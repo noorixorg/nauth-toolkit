@@ -5,6 +5,24 @@ All notable changes to nauth-toolkit will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.8.4] - 2026-11-30
+
+### Security
+
+- **Email and SMS MFA setup could be completed without a valid code (authentication bypass).** When an account's email or phone was already verified — the normal state for most users — `setup()` auto-completed and `verifySetup()` skipped the code check, so a caller with only the password could enrol an MFA device and be issued tokens without ever receiving a code. MFA setup now **always** sends a verification code and **always** verifies it, for both providers. `setup()` returns `{ maskedEmail }` / `{ maskedPhone }` only — the `{ deviceId, autoCompleted: true }` result is removed.
+  - **Impact:** any deployment using `@nauth-toolkit/mfa-email` or `@nauth-toolkit/mfa-sms`.
+  - **Action required on upgrade:**
+    1. Bump `@nauth-toolkit/mfa-email` and/or `@nauth-toolkit/mfa-sms` to `0.8.4` (with `@nauth-toolkit/core@0.8.4`).
+    2. In your frontend, **remove any `autoCompleted` / `deviceId`-from-setup handling** and always show the code-entry step — `getSetupData`/`setup` now always returns `{ maskedEmail }` / `{ maskedPhone }` and the user must submit the emailed/texted code to finish enrolment.
+    3. Expect one extra step for users enrolling email/SMS MFA right after verifying that same email/phone (e.g. forced setup at signup): they now confirm a code instead of auto-enrolling. This is intended — enrolling a factor must prove current control of it.
+  - Reported by Vishal Suwalka.
+
+### Fixed
+
+- **`passwordChanged` hook metadata.** `changedBy` now reflects forgot-password and admin-initiated resets as `reset` / `admin` instead of `user` (it was derived from a free-text reason that missed them), and `sessionsRevoked` now counts only live sessions that were signed out rather than every stored row, including already-expired ones. Reported by Imran Ali Rashid. See [lifecycle hooks](https://nauth.dev/docs/concepts/lifecycle-hooks).
+
+See the [v0.8.4 changelog](https://nauth.dev/changelog/v0.8.4) for detail.
+
 ## [0.8.3] - 2026-11-16
 
 ### Fixed
