@@ -127,9 +127,15 @@ export class EmailMFAProviderService extends BaseMFAProviderService {
       );
     }
 
-    // Send the Email verification code. `skipAlreadyVerifiedCheck` lets the code go out
-    // even when the primary email is already verified (the normal MFA-setup case); the
-    // user still has to return the code to `verifySetup()`.
+    // Send the Email MFA code via `sendMFAEmailCode` — the same path `sendChallenge()` uses at
+    // login. It uses the `mfaEmailCode` template with NO verification link. `sendVerificationEmail`
+    // must not be used here: it sends the signup "verify your email" template and, when a
+    // `baseUrl` is configured, embeds a `?code=` link; clicking that link consumes the token via
+    // the email-verification flow and the user's `verifySetup()` then fails. The token is still
+    // `type: 'email'`, so `verifySetup()` → `verifyEmailWithCode` finds it.
+    // `skipAlreadyVerifiedCheck` lets the code go out even when the primary email is already
+    // verified (the normal MFA-setup case); the user still has to return the code to
+    // `verifySetup()`.
     const sendDto = new SendVerificationEmailDTO();
     sendDto.sub = user.sub;
     sendDto.skipAlreadyVerifiedCheck = true;
@@ -137,7 +143,7 @@ export class EmailMFAProviderService extends BaseMFAProviderService {
     if (setupDataWithSession?.challengeSessionId) {
       sendDto.challengeSessionId = setupDataWithSession.challengeSessionId;
     }
-    await this.emailVerificationService.sendVerificationEmail(sendDto);
+    await this.emailVerificationService.sendMFAEmailCode(sendDto);
 
     const maskedEmail = this.maskEmail(email);
     this.logger?.log?.(`Email MFA code sent to: ${maskedEmail}`);

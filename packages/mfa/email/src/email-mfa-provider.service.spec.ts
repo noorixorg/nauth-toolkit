@@ -133,7 +133,7 @@ describe('EmailMFAProviderService', () => {
       });
     });
 
-    it('should NOT auto-complete when email is already verified: sends a code with skipAlreadyVerifiedCheck and returns maskedEmail', async () => {
+    it('should NOT auto-complete when email is already verified: sends an MFA code with skipAlreadyVerifiedCheck and returns maskedEmail', async () => {
       const verifiedUser = { ...mockUser, isEmailVerified: true };
       (service as any).getCurrentUserOrThrow = jest.fn().mockReturnValue(verifiedUser);
       (service as any).maskEmail = jest.fn().mockReturnValue('u***r@example.com');
@@ -143,10 +143,13 @@ describe('EmailMFAProviderService', () => {
         ContextStorage.set('CURRENT_USER', verifiedUser);
         const result = await service.setup({ email: 'user@example.com' });
 
-        expect(mockEmailVerificationService.sendVerificationEmail).toHaveBeenCalledTimes(1);
-        expect(mockEmailVerificationService.sendVerificationEmail).toHaveBeenCalledWith(
+        expect(mockEmailVerificationService.sendMFAEmailCode).toHaveBeenCalledTimes(1);
+        expect(mockEmailVerificationService.sendMFAEmailCode).toHaveBeenCalledWith(
           expect.objectContaining({ sub: 'user-123', skipAlreadyVerifiedCheck: true }),
         );
+        // Regression guard: setup must NOT use the signup verification path, which sends the
+        // "verify your email" template with a clickable ?code= link that would consume the token.
+        expect(mockEmailVerificationService.sendVerificationEmail).not.toHaveBeenCalled();
         expect(result).toEqual({ maskedEmail: 'u***r@example.com' });
         expect(result).not.toHaveProperty('autoCompleted');
         expect(result).not.toHaveProperty('deviceId');
@@ -154,27 +157,28 @@ describe('EmailMFAProviderService', () => {
       });
     });
 
-    it('should forward challengeSessionId to sendVerificationEmail', async () => {
+    it('should forward challengeSessionId to sendMFAEmailCode', async () => {
       (service as any).getCurrentUserOrThrow = jest.fn().mockReturnValue(mockUser);
       (service as any).maskEmail = jest.fn().mockReturnValue('u***r@example.com');
 
       await ContextStorage.run(async () => {
         ContextStorage.set('CURRENT_USER', mockUser);
         await service.setup({ email: 'user@example.com', challengeSessionId: 42 });
-        expect(mockEmailVerificationService.sendVerificationEmail).toHaveBeenCalledWith(
+        expect(mockEmailVerificationService.sendMFAEmailCode).toHaveBeenCalledWith(
           expect.objectContaining({ challengeSessionId: 42, skipAlreadyVerifiedCheck: true }),
         );
       });
     });
 
-    it('should send verification email when email is not verified', async () => {
+    it('should send an MFA code email when email is not verified', async () => {
       (service as any).getCurrentUserOrThrow = jest.fn().mockReturnValue(mockUser);
       (service as any).maskEmail = jest.fn().mockReturnValue('u***r@example.com');
 
       await ContextStorage.run(async () => {
         ContextStorage.set('CURRENT_USER', mockUser);
         const result = await service.setup({ email: 'user@example.com' });
-        expect(mockEmailVerificationService.sendVerificationEmail).toHaveBeenCalled();
+        expect(mockEmailVerificationService.sendMFAEmailCode).toHaveBeenCalled();
+        expect(mockEmailVerificationService.sendVerificationEmail).not.toHaveBeenCalled();
         expect(result).toEqual({ maskedEmail: 'u***r@example.com' });
       });
     });
