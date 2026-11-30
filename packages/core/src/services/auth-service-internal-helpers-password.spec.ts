@@ -125,6 +125,18 @@ describe('AuthServiceInternalHelpers - updateUserPassword', () => {
       expect(hookPayload().changedBy).toBe('reset');
     });
 
+    it("is 'admin' when the audit event is PASSWORD_RESET_COMPLETED with reason 'admin_reset' (GH #7: AdminAuthService.setPassword)", async () => {
+      await run({
+        audit: {
+          eventType: AuthAuditEventType.PASSWORD_RESET_COMPLETED,
+          eventStatus: 'SUCCESS',
+          reason: 'admin_reset',
+        },
+      });
+
+      expect(hookPayload().changedBy).toBe('admin');
+    });
+
     it("is 'admin' when the audit event is ADMIN_PASSWORD_RESET_COMPLETED (no reason set)", async () => {
       await run({
         audit: { eventType: AuthAuditEventType.ADMIN_PASSWORD_RESET_COMPLETED, eventStatus: 'SUCCESS' },

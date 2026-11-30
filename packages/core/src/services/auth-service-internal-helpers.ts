@@ -1220,12 +1220,18 @@ export class AuthServiceInternalHelpers {
     try {
       const clientInfo = this.clientInfoService.get();
       // Derive changedBy from the audit EVENT TYPE, not substrings of the free-text reason.
-      // The reason is unreliable: `confirmForgotPassword` uses `forgot_password` (no "reset"
-      // substring) and the admin-initiated reset the user completes sets no reason at all, so
-      // both used to fall through to 'user'. The event type is authoritative.
+      // The reason is unreliable as a substring match: `confirmForgotPassword` uses
+      // `forgot_password` (no "reset" substring) and the admin-initiated reset the user
+      // completes sets no reason at all, so both used to fall through to 'user'.
+      //
+      // One case the event type alone can't resolve: `AdminAuthService.setPassword()` (an admin
+      // setting the password directly, no code) and `confirmForgotPassword` (the user's own
+      // forgot-password flow) both audit as PASSWORD_RESET_COMPLETED, but must report as 'admin'
+      // and 'reset' respectively. They carry distinct, internally-set reasons, so an EXACT match
+      // on `admin_reset` (not a substring scan) reliably splits them. See GH #7.
       const eventType = audit?.eventType;
       const changedBy: 'user' | 'admin' | 'reset' =
-        eventType === AuthAuditEventType.ADMIN_PASSWORD_RESET_COMPLETED
+        audit?.reason === 'admin_reset' || eventType === AuthAuditEventType.ADMIN_PASSWORD_RESET_COMPLETED
           ? 'admin'
           : eventType === AuthAuditEventType.PASSWORD_RESET_COMPLETED
             ? 'reset'
