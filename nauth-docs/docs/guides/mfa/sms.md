@@ -337,7 +337,8 @@ POST /auth/mfa/setup-data
 
 | Scenario | Response |
 | --- | --- |
-| `phoneNumber` supplied | Number saved to the account (unverified), code sent: `{ "setupData": { "maskedPhone": "+1***2671" } }` |
+| `phoneNumber` supplied, different from the phone on file | Number saved to the account (unverified), code sent: `{ "setupData": { "maskedPhone": "+1***2671" } }` |
+| `phoneNumber` supplied, same as the phone on file | Treated as no change: code sent to the phone on file, even if already verified: `{ "setupData": { "maskedPhone": "+1***2671" } }` |
 | No `phoneNumber`, phone on file (verified or not) | Code sent to the phone on file: `{ "setupData": { "maskedPhone": "+1***2671" } }` |
 | No `phoneNumber`, no phone on file | `PHONE_REQUIRED` error |
 | `phoneNumber` not E.164 | `INVALID_PHONE_FORMAT` error |
@@ -534,7 +535,8 @@ POST /auth/challenge/setup-data
 
 | Scenario | Response |
 | --- | --- |
-| `phoneNumber` supplied | Number saved to the account (unverified), code sent: `{ "setupData": { "maskedPhone": "+1***2671" } }` |
+| `phoneNumber` supplied, different from the phone on file | Number saved to the account (unverified), code sent: `{ "setupData": { "maskedPhone": "+1***2671" } }` |
+| `phoneNumber` supplied, same as the phone on file | Treated as no change: code sent to the phone on file, even if already verified: `{ "setupData": { "maskedPhone": "+1***2671" } }` |
 | No `phoneNumber`, phone on file (verified or not) | Code sent to the phone on file: `{ "setupData": { "maskedPhone": "+1***2671" } }` |
 | No `phoneNumber`, no phone on file | `PHONE_REQUIRED` error |
 | `phoneNumber` not E.164 | `INVALID_PHONE_FORMAT` error |

@@ -38,15 +38,24 @@ interface PasswordChangedMetadata {
 | Property          | Type                           | Description                             |
 | ----------------- | ------------------------------ | --------------------------------------- |
 | `user`            | `IUser`                        | User whose password was changed         |
-| `changedBy`       | `'user' \| 'admin' \| 'reset'` | How password was changed                |
+| `changedBy`       | `'user' \| 'admin' \| 'reset'` | How password was changed (see below)    |
 | `sessionsRevoked` | `number`                       | Number of sessions revoked              |
 | `clientInfo`      | `ClientInfo`                   | IP, user agent, location                |
 
 ## When Hook Fires
 
 - User changes own password via `changePassword()`
-- Admin sets new password via `adminSetPassword()`
-- Password reset completed via `confirmPasswordReset()`
+- Admin sets a new password via [`AdminAuthService.setPassword()`](../services/admin-auth-service#setpassword)
+- Admin-initiated reset completed by the user via [`AdminAuthService.confirmResetPassword()`](../services/admin-auth-service#confirmresetpassword)
+- Forgot-password reset completed via `confirmForgotPassword()`
+
+### `changedBy` values
+
+| Value | When |
+| --- | --- |
+| `'user'` | The user changed their own password (`changePassword()`) |
+| `'reset'` | The user completed their own forgot-password reset |
+| `'admin'` | An administrator set the password directly (`setPassword()`) or initiated a reset the user completed with a code |
 
 ## Example
 

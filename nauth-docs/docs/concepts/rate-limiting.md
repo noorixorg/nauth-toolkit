@@ -131,10 +131,12 @@ Two mechanisms that work together:
 
 | Mechanism | Purpose | Example |
 |---|---|---|
-| **Resend delay** | Fixed cooldown between successive requests | `resendDelay: 60` --- can't resend within 60s |
+| **Resend delay** | Cooldown holding back an outstanding (unused) code | `resendDelay: 60` --- can't resend within 60s while the last code is unused |
 | **Rate limit window** | Total cap over time period | `rateLimitMax: 3, rateLimitWindow: 3600` --- max 3 codes per hour |
 
 Combined: earliest possible 3 codes at 0s, 60s, 120s. After 3 codes, wait until window expires.
+
+The resend delay only applies while the newest code is still unused. Once a code has been entered, the next send is not held back by the delay, but `rateLimitMax` still applies. Within the delay, a still-valid unused code tied to the current challenge is reused instead of resent.
 
 ## Token Refresh Locking
 

@@ -72,7 +72,7 @@ Control how often users can request and attempt email/SMS verification codes:
 
 | Option | Type | Default | Description |
 |---|---|---|---|
-| `resendDelay` | `number` | `60` | Minimum seconds between resend requests |
+| `resendDelay` | `number` | `60` | Minimum seconds before an unused code can be resent |
 | `rateLimitMax` | `number` | `3` | Max codes per `rateLimitWindow` |
 | `rateLimitWindow` | `number` | `3600` | Window (seconds) for code sending limit |
 | `maxAttemptsPerUser` | `number` | `10` | Max wrong-code attempts per user |
@@ -80,7 +80,7 @@ Control how often users can request and attempt email/SMS verification codes:
 | `attemptWindow` | `number` | `3600` | Window (seconds) for attempt limits |
 
 :::tip[Resend delay vs rate limit]
-`resendDelay` is a fixed cooldown between consecutive requests. `rateLimitMax` + `rateLimitWindow` is the total cap over a time period. Both work together.
+`resendDelay` is a cooldown that holds back an outstanding (unused) code; an already-used code does not block the next send. `rateLimitMax` + `rateLimitWindow` is the total cap over a time period. Both work together.
 :::
 
 ## Step 3: Configure Password Reset Limits

@@ -5,6 +5,17 @@ All notable changes to nauth-toolkit will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.8.5] - 2026-11-30
+
+### Fixed
+
+- **SMS MFA setup works again on your existing verified number.** Supplying the account's own already-verified phone no longer fails with `VERIFY_ALREADY_VERIFIED`; it is treated as no change and a code is sent. See [SMS MFA](https://nauth.dev/docs/guides/mfa/sms).
+- **`passwordChanged` reports `changedBy: 'admin'` when an admin sets a password directly** with `AdminAuthService.setPassword()` (it reported `reset`). See the [hook reference](https://nauth.dev/docs/api/core/hooks/password-changed-hook).
+- **Email verification codes no longer fail with `RATE_LIMIT_RESEND` when they shouldn't.** The resend delay now holds back only an outstanding unused code, so signing in again at `VERIFY_EMAIL` and enrolling email MFA right after signup work; a reused code no longer counts toward `rateLimitMax`. See [rate limiting](https://nauth.dev/docs/guides/rate-limiting).
+- **Email MFA setup now sends the MFA code email, not the signup verification email.** Since 0.8.4, enrolling email MFA on a verified address sent the "verify your email" template — with a clickable `?code=` link when `baseUrl` is set — and following that link consumed the code, so setup then failed. Setup now uses the `mfaEmailCode` template (no link), the same email as a login challenge. See [Email MFA](https://nauth.dev/docs/guides/mfa/email).
+
+See the [v0.8.5 changelog](https://nauth.dev/changelog/v0.8.5) for detail.
+
 ## [0.8.4] - 2026-11-30
 
 ### Security
