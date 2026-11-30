@@ -106,10 +106,17 @@ export class SMSMFAProviderService extends BaseMFAProviderService {
     const dto = setupData as (SetupSMSMFADTO & { challengeSessionId?: number }) | undefined;
     const userEntity = user as unknown as Record<string, unknown>;
     const currentPhone = (userEntity.phone as string | null | undefined) || undefined;
-    const suppliedPhone =
+    const rawSuppliedPhone =
       typeof dto?.phoneNumber === 'string' && dto.phoneNumber.trim() !== ''
         ? dto.phoneNumber.replace(/\s/g, '')
         : undefined;
+    // A supplied number equal to the one already on file is not a change. Treat it as "no
+    // number supplied" so it takes the sendVerificationSMS({ skipAlreadyVerifiedCheck: true })
+    // path below. Routing it through setPhoneAndSendVerification() instead would hit
+    // sendVerificationSMS({ skipAlreadyVerifiedCheck: false }) and throw ALREADY_VERIFIED for an
+    // already-verified current number, so a client that pre-fills the profile number could not
+    // enrol SMS MFA. See GH #8.
+    const suppliedPhone = rawSuppliedPhone === currentPhone ? undefined : rawSuppliedPhone;
     const targetPhone = suppliedPhone || currentPhone;
 
     if (!targetPhone) {

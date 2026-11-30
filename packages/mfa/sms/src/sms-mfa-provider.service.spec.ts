@@ -134,7 +134,7 @@ describe('SMSMFAProviderService', () => {
       expect(mockPhoneVerificationService.setPhoneAndSendVerification).not.toHaveBeenCalled();
     });
 
-    it('should NOT auto-complete when the supplied phone equals the current verified phone: re-sends via setPhoneAndSendVerification', async () => {
+    it('should treat a supplied phone equal to the current verified phone as no number supplied: sends via sendVerificationSMS with skipAlreadyVerifiedCheck (GH #8)', async () => {
       const verifiedUser = { ...mockUser, isPhoneVerified: true };
       (service as any).getCurrentUserOrThrow = jest.fn().mockReturnValue(verifiedUser);
       (service as any).maskPhone = jest.fn().mockReturnValue('***-***-7890');
@@ -149,9 +149,27 @@ describe('SMSMFAProviderService', () => {
       });
 
       expect(verifySetupSpy).not.toHaveBeenCalled();
-      expect(mockPhoneVerificationService.setPhoneAndSendVerification).toHaveBeenCalledWith(
-        expect.objectContaining({ sub: verifiedUser.sub, phone: '+1234567890' }),
+      expect(mockPhoneVerificationService.sendVerificationSMS).toHaveBeenCalledTimes(1);
+      expect(mockPhoneVerificationService.sendVerificationSMS).toHaveBeenCalledWith(
+        expect.objectContaining({ sub: verifiedUser.sub, skipAlreadyVerifiedCheck: true }),
       );
+      expect(mockPhoneVerificationService.setPhoneAndSendVerification).not.toHaveBeenCalled();
+    });
+
+    it('should ignore whitespace differences: a supplied phone that equals the current phone after whitespace removal still takes the sendVerificationSMS path', async () => {
+      const verifiedUser = { ...mockUser, isPhoneVerified: true };
+      (service as any).getCurrentUserOrThrow = jest.fn().mockReturnValue(verifiedUser);
+      (service as any).maskPhone = jest.fn().mockReturnValue('***-***-7890');
+
+      await ContextStorage.run(async () => {
+        ContextStorage.set('CURRENT_USER', verifiedUser);
+        await service.setup({ phoneNumber: '+1 234 567 890' });
+      });
+
+      expect(mockPhoneVerificationService.sendVerificationSMS).toHaveBeenCalledWith(
+        expect.objectContaining({ skipAlreadyVerifiedCheck: true }),
+      );
+      expect(mockPhoneVerificationService.setPhoneAndSendVerification).not.toHaveBeenCalled();
     });
 
     it('should NOT auto-complete when no phone is supplied and the phone on file is verified: sends a code with skipAlreadyVerifiedCheck', async () => {
@@ -196,17 +214,17 @@ describe('SMSMFAProviderService', () => {
       );
     });
 
-    it('should send through setPhoneAndSendVerification when the supplied phone equals the current unverified phone', async () => {
+    it('should send via sendVerificationSMS with skipAlreadyVerifiedCheck when the supplied phone equals the current unverified phone', async () => {
       (service as any).getCurrentUserOrThrow = jest.fn().mockReturnValue(mockUser);
       (service as any).maskPhone = jest.fn().mockReturnValue('***-***-7890');
 
       await ContextStorage.run(async () => {
         ContextStorage.set('CURRENT_USER', mockUser);
         const result = await service.setup({ phoneNumber: '+1234567890' });
-        expect(mockPhoneVerificationService.setPhoneAndSendVerification).toHaveBeenCalledWith(
-          expect.objectContaining({ sub: mockUser.sub, phone: '+1234567890' }),
+        expect(mockPhoneVerificationService.sendVerificationSMS).toHaveBeenCalledWith(
+          expect.objectContaining({ sub: mockUser.sub, skipAlreadyVerifiedCheck: true }),
         );
-        expect(mockPhoneVerificationService.sendVerificationSMS).not.toHaveBeenCalled();
+        expect(mockPhoneVerificationService.setPhoneAndSendVerification).not.toHaveBeenCalled();
         expect(result).toEqual({ maskedPhone: '***-***-7890' });
       });
 
@@ -335,19 +353,22 @@ describe('SMSMFAProviderService', () => {
         ['empty', ''],
         ['blank', '   '],
         ['undefined', undefined],
-      ])('throws VALIDATION_FAILED for a %s code with a verified phone (never auto-completes)', async (_label, code) => {
-        await ContextStorage.run(async () => {
-          ContextStorage.set('CURRENT_USER', verifiedUser);
-          await expect(service.verifySetup({ code: code as unknown as string })).rejects.toMatchObject({
-            code: AuthErrorCode.VALIDATION_FAILED,
-            message: 'Verification code is required',
+      ])(
+        'throws VALIDATION_FAILED for a %s code with a verified phone (never auto-completes)',
+        async (_label, code) => {
+          await ContextStorage.run(async () => {
+            ContextStorage.set('CURRENT_USER', verifiedUser);
+            await expect(service.verifySetup({ code: code as unknown as string })).rejects.toMatchObject({
+              code: AuthErrorCode.VALIDATION_FAILED,
+              message: 'Verification code is required',
+            });
           });
-        });
 
-        expect(mockPhoneVerificationService.verifyPhoneWithCodeBySub).not.toHaveBeenCalled();
-        expect(createDeviceMock).not.toHaveBeenCalled();
-        expect(enableMFAMock).not.toHaveBeenCalled();
-      });
+          expect(mockPhoneVerificationService.verifyPhoneWithCodeBySub).not.toHaveBeenCalled();
+          expect(createDeviceMock).not.toHaveBeenCalled();
+          expect(enableMFAMock).not.toHaveBeenCalled();
+        },
+      );
 
       it('preserves an NAuthException from verifyPhoneWithCodeBySub and creates no device', async () => {
         const original = new NAuthException(AuthErrorCode.VERIFICATION_TOO_MANY_ATTEMPTS, 'Too many attempts');
@@ -589,13 +610,13 @@ describe('SMSMFAProviderService', () => {
   });
 
   describe('setup - challengeSessionId handling', () => {
-    it('should forward challengeSessionId into setPhoneAndSendVerification when a phone number is supplied', async () => {
+    it('should forward challengeSessionId into setPhoneAndSendVerification when a new phone number is supplied', async () => {
       (service as any).getCurrentUserOrThrow = jest.fn().mockReturnValue(mockUser);
       (service as any).maskPhone = jest.fn().mockReturnValue('***-***-7890');
 
       await ContextStorage.run(async () => {
         ContextStorage.set('CURRENT_USER', mockUser);
-        await service.setup({ phoneNumber: '+1234567890', challengeSessionId: 123 });
+        await service.setup({ phoneNumber: '+1999999999', challengeSessionId: 123 });
         expect(mockPhoneVerificationService.setPhoneAndSendVerification).toHaveBeenCalledWith(
           expect.objectContaining({ challengeSessionId: 123 }),
         );
@@ -621,7 +642,7 @@ describe('SMSMFAProviderService', () => {
 
       await ContextStorage.run(async () => {
         ContextStorage.set('CURRENT_USER', mockUser);
-        await service.setup({ phoneNumber: '+1234567890', challengeSessionId: 123 });
+        await service.setup({ phoneNumber: '+1999999999', challengeSessionId: 123 });
         expect(mockLogger.debug).toHaveBeenCalledWith(expect.stringContaining('challengeSessionId=123'));
       });
     });
