@@ -155,6 +155,7 @@ describe('EmailVerificationService', () => {
       get: jest.fn(),
       set: jest.fn(),
       incr: jest.fn().mockResolvedValue(1),
+      decr: jest.fn().mockResolvedValue(0),
       expire: jest.fn().mockResolvedValue(undefined),
       ttl: jest.fn().mockResolvedValue(3600),
       del: jest.fn().mockResolvedValue(undefined),
@@ -362,6 +363,76 @@ describe('EmailVerificationService', () => {
       await service.sendVerificationEmail(createSendVerificationEmailDto({ sub: 'user-sub-123' }));
 
       expect(mockEmailProvider.sendVerificationEmail).toHaveBeenCalled();
+    });
+
+    it('should NOT apply the resend delay to a recently USED code and should send a fresh code (GH #6)', async () => {
+      const usedToken = {
+        ...mockVerificationToken,
+        usedAt: new Date(Date.now() - 10 * 1000),
+        createdAt: new Date(Date.now() - 30 * 1000), // within the 60s resend delay
+      };
+      mockStorageAdapter.incr.mockResolvedValue(1);
+      mockStorageAdapter.ttl.mockResolvedValue(3600);
+      mockUserRepository.findOne.mockResolvedValue(mockUser as any);
+      mockVerificationTokenRepository.findOne.mockResolvedValue(usedToken as any);
+      mockVerificationTokenRepository.create.mockReturnValue(mockVerificationToken as any);
+      mockVerificationTokenRepository.save.mockResolvedValue(mockVerificationToken as any);
+
+      await expect(
+        service.sendVerificationEmail(createSendVerificationEmailDto({ sub: 'user-sub-123' })),
+      ).resolves.toEqual({ tokenId: 456 });
+
+      expect(mockEmailProvider.sendVerificationEmail).toHaveBeenCalledTimes(1);
+    });
+
+    it('should link the outstanding unused code to the challenge session and NOT send when within the resend delay (GH #6)', async () => {
+      const outstandingToken = {
+        ...mockVerificationToken,
+        id: 789,
+        usedAt: null,
+        expiresAt: new Date(Date.now() + 3600000),
+        createdAt: new Date(Date.now() - 30 * 1000), // within the 60s resend delay
+      };
+      mockStorageAdapter.incr.mockResolvedValue(1);
+      mockStorageAdapter.ttl.mockResolvedValue(3600);
+      mockUserRepository.findOne.mockResolvedValue(mockUser as any);
+      mockVerificationTokenRepository.findOne.mockResolvedValue(outstandingToken as any);
+
+      const result = await service.sendVerificationEmail(
+        createSendVerificationEmailDto({ sub: 'user-sub-123', challengeSessionId: 321 }),
+      );
+
+      expect(result).toEqual({ tokenId: 789 });
+      expect(mockVerificationTokenRepository.update).toHaveBeenCalledWith({ id: 789 }, { challengeSessionId: 321 });
+      expect(mockEmailProvider.sendVerificationEmail).not.toHaveBeenCalled();
+      expect(mockVerificationTokenRepository.save).not.toHaveBeenCalled();
+      // Nothing was sent, so the rateLimitMax window slot taken by incr is handed back (GH #6):
+      // decr is called exactly once, with the same key incr used.
+      expect(mockStorageAdapter.decr).toHaveBeenCalledTimes(1);
+      expect(mockStorageAdapter.decr).toHaveBeenCalledWith(mockStorageAdapter.incr.mock.calls[0][0]);
+    });
+
+    it('should still throw RATE_LIMIT_RESEND for an outstanding unused code within the resend delay when no challengeSessionId is given (GH #6 guard)', async () => {
+      const outstandingToken = {
+        ...mockVerificationToken,
+        usedAt: null,
+        expiresAt: new Date(Date.now() + 3600000),
+        createdAt: new Date(Date.now() - 30 * 1000),
+      };
+      mockStorageAdapter.incr.mockResolvedValue(1);
+      mockStorageAdapter.ttl.mockResolvedValue(3600);
+      mockUserRepository.findOne.mockResolvedValue(mockUser as any);
+      mockVerificationTokenRepository.findOne.mockResolvedValue(outstandingToken as any);
+
+      await expect(
+        service.sendVerificationEmail(createSendVerificationEmailDto({ sub: 'user-sub-123' })),
+      ).rejects.toMatchObject({ code: AuthErrorCode.RATE_LIMIT_RESEND });
+
+      expect(mockEmailProvider.sendVerificationEmail).not.toHaveBeenCalled();
+      expect(mockVerificationTokenRepository.update).not.toHaveBeenCalledWith(
+        { id: outstandingToken.id },
+        expect.objectContaining({ challengeSessionId: expect.anything() }),
+      );
     });
 
     it('should invalidate existing unused tokens', async () => {
@@ -573,6 +644,27 @@ describe('EmailVerificationService', () => {
         expect(error).toBeInstanceOf(NAuthException);
         expect(error.code).toBe(AuthErrorCode.RATE_LIMIT_RESEND);
       }
+    });
+
+    it('should NOT apply the resend delay to a recently USED code and should send a fresh MFA code (GH #6)', async () => {
+      const usedToken = {
+        ...mockVerificationToken,
+        usedAt: new Date(Date.now() - 10 * 1000),
+        createdAt: new Date(Date.now() - 30 * 1000), // within the 60s resend delay
+      };
+      mockStorageAdapter.incr.mockResolvedValue(1);
+      mockStorageAdapter.ttl.mockResolvedValue(3600);
+      mockUserRepository.findOne.mockResolvedValue(mockUser as any);
+      mockVerificationTokenRepository.findOne.mockResolvedValue(usedToken as any);
+      mockVerificationTokenRepository.create.mockReturnValue(mockVerificationToken as any);
+      mockVerificationTokenRepository.save.mockResolvedValue(mockVerificationToken as any);
+
+      const result = await service.sendMFAEmailCode(
+        createSendVerificationEmailDto({ sub: 'user-sub-123', skipAlreadyVerifiedCheck: true }),
+      );
+
+      expect(result.tokenId).toBeDefined();
+      expect(mockEmailProvider.sendMFAEmailCode).toHaveBeenCalledTimes(1);
     });
 
     it('should allow sending MFA code even if email is already verified', async () => {

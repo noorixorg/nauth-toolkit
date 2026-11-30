@@ -150,7 +150,14 @@ export class AuthChallengeHelperService {
         this.logger?.log?.(`Verification email sent successfully to: ${user.email}`);
       } catch (error: unknown) {
         const errorMessage = error instanceof Error ? error.message : 'Unknown error';
-        this.logger?.error?.(`Failed to send verification email to ${user.email}: ${errorMessage}`);
+        const errorCode = error instanceof NAuthException ? error.code : undefined;
+        // Rate limit / resend delay are the limiter working, not a fault — log at warn (as the
+        // MFA branches below do) so they don't trip error alerting. See GH #6.
+        if (errorCode === AuthErrorCode.RATE_LIMIT_RESEND || errorCode === AuthErrorCode.RATE_LIMIT_EMAIL) {
+          this.logger?.warn?.(`Verification email not sent to ${user.email} (rate limited): ${errorMessage}`);
+        } else {
+          this.logger?.error?.(`Failed to send verification email to ${user.email}: ${errorMessage}`);
+        }
         // Re-throw the error so user knows email wasn't sent
         throw error;
       }
@@ -170,7 +177,14 @@ export class AuthChallengeHelperService {
         this.logger?.log?.(`Verification SMS sent successfully to: ${user.phone}`);
       } catch (error: unknown) {
         const errorMessage = error instanceof Error ? error.message : 'Unknown error';
-        this.logger?.error?.(`Failed to send verification SMS to ${user.phone}: ${errorMessage}`);
+        const errorCode = error instanceof NAuthException ? error.code : undefined;
+        // Rate limit / resend delay are the limiter working, not a fault — log at warn (as the
+        // MFA branches below do) so they don't trip error alerting. See GH #6.
+        if (errorCode === AuthErrorCode.RATE_LIMIT_RESEND || errorCode === AuthErrorCode.RATE_LIMIT_SMS) {
+          this.logger?.warn?.(`Verification SMS not sent to ${user.phone} (rate limited): ${errorMessage}`);
+        } else {
+          this.logger?.error?.(`Failed to send verification SMS to ${user.phone}: ${errorMessage}`);
+        }
         // Re-throw the error so user knows SMS wasn't sent
         throw error;
       }

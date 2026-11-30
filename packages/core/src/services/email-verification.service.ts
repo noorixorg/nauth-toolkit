@@ -122,9 +122,26 @@ export class EmailVerificationService {
       order: { createdAt: 'DESC' },
     })) as IVerificationToken | null;
 
-    if (lastToken) {
+    // The resend delay only holds back a still-outstanding (unused) code. A code that has
+    // already been entered doesn't gate the next one — e.g. email MFA setup right after signup,
+    // where the newest email token is the VERIFY_EMAIL code the user just used. The
+    // rateLimitMax/rateLimitWindow cap above still bounds how many emails go out. See GH #6.
+    if (lastToken && lastToken.usedAt === null) {
       const secondsSinceLastSend = (Date.now() - lastToken.createdAt.getTime()) / 1000;
       if (secondsSinceLastSend < resendDelay) {
+        // Still-valid unused code linked to a challenge: reuse it rather than sending another,
+        // as sendMFAEmailCode / sendVerificationSMS do (e.g. a re-login that reuses the
+        // VERIFY_EMAIL challenge within the resend delay). See GH #6.
+        if (challengeSessionId && lastToken.expiresAt > new Date()) {
+          this.logger?.log?.(
+            `Resend delay active but linking existing token ${lastToken.id} to new challenge session ${challengeSessionId}. No new email sent.`,
+          );
+          await this.verificationTokenRepo.update({ id: lastToken.id }, { challengeSessionId });
+          // Nothing was sent, so hand back the rateLimitMax window slot taken by the incr above;
+          // otherwise a few re-logins within the delay would exhaust the per-window cap. See GH #6.
+          await this.storageAdapter.decr(rateLimitKey);
+          return { tokenId: lastToken.id as number };
+        }
         const waitSeconds = Math.ceil(resendDelay - secondsSinceLastSend);
         throw new NAuthException(
           AuthErrorCode.RATE_LIMIT_RESEND,
@@ -298,7 +315,10 @@ export class EmailVerificationService {
       order: { createdAt: 'DESC' },
     })) as IVerificationToken | null;
 
-    if (lastToken) {
+    // A used code doesn't hold back the next one (it's already been entered); only an
+    // outstanding unused code gates a resend. The rateLimitMax/rateLimitWindow cap above still
+    // applies. See GH #6.
+    if (lastToken && lastToken.usedAt === null) {
       const secondsSinceLastSend = (Date.now() - lastToken.createdAt.getTime()) / 1000;
       this.logger?.debug?.(
         `Email last token: tokenId=${lastToken.id}, createdAt=${lastToken.createdAt.toISOString()}, secondsSince=${secondsSinceLastSend.toFixed(1)}s`,
@@ -308,11 +328,14 @@ export class EmailVerificationService {
 
         // If challengeSessionId is provided and token is still valid, link it to the new challenge session
         // This allows the token to be found by the new session (e.g., during rapid re-logins)
-        if (challengeSessionId && lastToken.usedAt === null && lastToken.expiresAt > new Date()) {
+        if (challengeSessionId && lastToken.expiresAt > new Date()) {
           this.logger?.log?.(
             `Resend delay active but linking existing token ${lastToken.id} to new challenge session ${challengeSessionId}. No new email sent.`,
           );
           await this.verificationTokenRepo.update({ id: lastToken.id }, { challengeSessionId });
+          // Nothing was sent, so hand back the rateLimitMax window slot taken by the incr above;
+          // otherwise a few re-logins within the delay would exhaust the per-window cap. See GH #6.
+          await this.storageAdapter.decr(rateLimitKey);
           // Return success response with existing token ID (no new email sent)
           return { tokenId: lastToken.id as number };
         }
