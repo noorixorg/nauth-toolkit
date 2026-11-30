@@ -328,6 +328,7 @@ describe('AuthService', () => {
       updateTokens: jest.fn(),
       revokeSession: jest.fn(),
       revokeAllUserSessions: jest.fn(),
+      countUserSessions: jest.fn().mockResolvedValue(0),
       markRefreshTokenAsUsed: jest.fn(),
       isRefreshTokenUsed: jest.fn().mockResolvedValue(false),
       acquireRefreshLock: jest.fn().mockResolvedValue(true),

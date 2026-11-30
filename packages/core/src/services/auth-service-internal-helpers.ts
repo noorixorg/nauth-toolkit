@@ -1175,7 +1175,15 @@ export class AuthServiceInternalHelpers {
     // Session revocation
     // ============================================================================
     let sessionsRevoked = 0;
+    // Live sessions (not revoked AND not expired) at the moment of the change — this is what
+    // the user-facing passwordChanged hook reports as "signed out of N devices". It is a
+    // subset of the rows revokeAllUserSessions() touches: that method flips every non-revoked
+    // row, including ones that had already lapsed, and its count is right for the audit trail
+    // but overstates how many devices were actually signed in. Captured before the revoke,
+    // because afterwards the live count is zero.
+    let liveSessionsRevoked = 0;
     if (revokeSessions) {
+      liveSessionsRevoked = await this.sessionService.countUserSessions(userEntity.id);
       sessionsRevoked = await this.sessionService.revokeAllUserSessions(userEntity.id, revokeReason);
     }
 
@@ -1211,10 +1219,21 @@ export class AuthServiceInternalHelpers {
     // ============================================================================
     try {
       const clientInfo = this.clientInfoService.get();
+      // Derive changedBy from the audit EVENT TYPE, not substrings of the free-text reason.
+      // The reason is unreliable: `confirmForgotPassword` uses `forgot_password` (no "reset"
+      // substring) and the admin-initiated reset the user completes sets no reason at all, so
+      // both used to fall through to 'user'. The event type is authoritative.
+      const eventType = audit?.eventType;
+      const changedBy: 'user' | 'admin' | 'reset' =
+        eventType === AuthAuditEventType.ADMIN_PASSWORD_RESET_COMPLETED
+          ? 'admin'
+          : eventType === AuthAuditEventType.PASSWORD_RESET_COMPLETED
+            ? 'reset'
+            : 'user';
       await this.hookRegistry.executePasswordChanged({
         user: userEntity,
-        changedBy: audit?.reason?.includes('admin') ? 'admin' : audit?.reason?.includes('reset') ? 'reset' : 'user',
-        sessionsRevoked,
+        changedBy,
+        sessionsRevoked: liveSessionsRevoked,
         clientInfo: {
           ipAddress: clientInfo.ipAddress,
           userAgent: clientInfo.userAgent,
