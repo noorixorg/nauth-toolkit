@@ -134,32 +134,47 @@ describe('SMSMFAProviderService', () => {
       expect(mockPhoneVerificationService.setPhoneAndSendVerification).not.toHaveBeenCalled();
     });
 
-    it('should auto-complete setup when supplied phone equals the current verified phone', async () => {
+    it('should NOT auto-complete when the supplied phone equals the current verified phone: re-sends via setPhoneAndSendVerification', async () => {
       const verifiedUser = { ...mockUser, isPhoneVerified: true };
-      (service as any).verifySetup = jest.fn().mockResolvedValue(123);
       (service as any).getCurrentUserOrThrow = jest.fn().mockReturnValue(verifiedUser);
+      (service as any).maskPhone = jest.fn().mockReturnValue('***-***-7890');
+      const verifySetupSpy = jest.spyOn(service, 'verifySetup');
 
       await ContextStorage.run(async () => {
         ContextStorage.set('CURRENT_USER', verifiedUser);
         const result = await service.setup({ phoneNumber: '+1234567890' });
-        expect(result).toEqual({ deviceId: 123, autoCompleted: true });
+        expect(result).toEqual({ maskedPhone: '***-***-7890' });
+        expect(result).not.toHaveProperty('autoCompleted');
+        expect(result).not.toHaveProperty('deviceId');
       });
 
-      expect((service as any).verifySetup).toHaveBeenCalledWith({ code: '' }, undefined);
-      expect(mockPhoneVerificationService.setPhoneAndSendVerification).not.toHaveBeenCalled();
-      expect(mockPhoneVerificationService.sendVerificationSMS).not.toHaveBeenCalled();
+      expect(verifySetupSpy).not.toHaveBeenCalled();
+      expect(mockPhoneVerificationService.setPhoneAndSendVerification).toHaveBeenCalledWith(
+        expect.objectContaining({ sub: verifiedUser.sub, phone: '+1234567890' }),
+      );
     });
 
-    it('should auto-complete setup when no phone is supplied and the phone on file is verified', async () => {
+    it('should NOT auto-complete when no phone is supplied and the phone on file is verified: sends a code with skipAlreadyVerifiedCheck', async () => {
       const verifiedUser = { ...mockUser, isPhoneVerified: true };
-      (service as any).verifySetup = jest.fn().mockResolvedValue(456);
       (service as any).getCurrentUserOrThrow = jest.fn().mockReturnValue(verifiedUser);
+      (service as any).maskPhone = jest.fn().mockReturnValue('***-***-7890');
+      const verifySetupSpy = jest.spyOn(service, 'verifySetup');
 
       await ContextStorage.run(async () => {
         ContextStorage.set('CURRENT_USER', verifiedUser);
         const result = await service.setup();
-        expect(result).toEqual({ deviceId: 456, autoCompleted: true });
+        expect(result).toEqual({ maskedPhone: '***-***-7890' });
+        expect(result).not.toHaveProperty('autoCompleted');
+        expect(result).not.toHaveProperty('deviceId');
       });
+
+      expect(verifySetupSpy).not.toHaveBeenCalled();
+      expect(mockPhoneVerificationService.sendVerificationSMS).toHaveBeenCalledTimes(1);
+      expect(mockPhoneVerificationService.sendVerificationSMS).toHaveBeenCalledWith(
+        expect.objectContaining({ sub: verifiedUser.sub, skipAlreadyVerifiedCheck: true }),
+      );
+      expect(mockPhoneVerificationService.setPhoneAndSendVerification).not.toHaveBeenCalled();
+      expect(mockMfaDeviceRepository.save).not.toHaveBeenCalled();
     });
 
     it('should NOT auto-complete when the supplied phone differs from the current verified phone', async () => {
@@ -265,19 +280,113 @@ describe('SMSMFAProviderService', () => {
   });
 
   describe('verifySetup', () => {
-    it('should skip code verification when phone is already verified', async () => {
-      const verifiedUser = { ...mockUser, isPhoneVerified: true, id: 1 };
-      const mockDevice = { id: 123, phoneNumber: '+1234567890', isActive: true } as BaseMFADevice;
-      (service as any).getCurrentUserOrThrow = jest.fn().mockReturnValue(verifiedUser);
-      (service as any).createDevice = jest.fn().mockResolvedValue(mockDevice);
-      (service as any).enableMFAForUser = jest.fn().mockResolvedValue(undefined);
-      mockUserRepository.findOne.mockResolvedValue({ id: 1, phone: '+1234567890' } as any);
+    describe('MFA setup auth-bypass regression (verified phone must not skip the code)', () => {
+      let verifiedUser: IUser;
+      let createDeviceMock: jest.Mock;
+      let enableMFAMock: jest.Mock;
 
-      await ContextStorage.run(async () => {
-        ContextStorage.set('CURRENT_USER', verifiedUser);
-        const result = await service.verifySetup({ phoneNumber: '+1234567890', code: '' });
-        expect(result).toBe(123);
+      beforeEach(() => {
+        verifiedUser = { ...mockUser, isPhoneVerified: true, id: 1 };
+        createDeviceMock = jest
+          .fn()
+          .mockResolvedValue({ id: 123, phoneNumber: '+1234567890', isActive: true } as BaseMFADevice);
+        enableMFAMock = jest.fn().mockResolvedValue(undefined);
+        (service as any).getCurrentUserOrThrow = jest.fn().mockReturnValue(verifiedUser);
+        (service as any).createDevice = createDeviceMock;
+        (service as any).enableMFAForUser = enableMFAMock;
+        mockUserRepository.findOne.mockResolvedValue({ id: 1, phone: '+1234567890' } as any);
+      });
+
+      it('rejects a WRONG code with a verified phone and creates no device / enables no MFA', async () => {
+        mockPhoneVerificationService.verifyPhoneWithCodeBySub.mockRejectedValue(new Error('bad code'));
+
+        await ContextStorage.run(async () => {
+          ContextStorage.set('CURRENT_USER', verifiedUser);
+          await expect(service.verifySetup({ code: '000000' })).rejects.toMatchObject({
+            code: AuthErrorCode.VERIFICATION_CODE_INVALID,
+            message: 'Invalid SMS code',
+          });
+        });
+
+        expect(mockPhoneVerificationService.verifyPhoneWithCodeBySub).toHaveBeenCalledTimes(1);
+        expect(createDeviceMock).not.toHaveBeenCalled();
+        expect(enableMFAMock).not.toHaveBeenCalled();
+        expect(mockMfaDeviceRepository.save).not.toHaveBeenCalled();
+        expect(mockMfaDeviceRepository.update).not.toHaveBeenCalled();
+      });
+
+      it('accepts a CORRECT code with a verified phone, creates the device and enables MFA', async () => {
+        mockPhoneVerificationService.verifyPhoneWithCodeBySub.mockResolvedValue({ success: true } as never);
+
+        await ContextStorage.run(async () => {
+          ContextStorage.set('CURRENT_USER', verifiedUser);
+          const result = await service.verifySetup({ code: '123456' });
+          expect(result).toBe(123);
+        });
+
+        expect(mockPhoneVerificationService.verifyPhoneWithCodeBySub).toHaveBeenCalledWith(
+          expect.objectContaining({ sub: verifiedUser.sub, code: '123456' }),
+        );
+        expect(createDeviceMock).toHaveBeenCalledTimes(1);
+        expect(enableMFAMock).toHaveBeenCalledTimes(1);
+      });
+
+      it.each([
+        ['empty', ''],
+        ['blank', '   '],
+        ['undefined', undefined],
+      ])('throws VALIDATION_FAILED for a %s code with a verified phone (never auto-completes)', async (_label, code) => {
+        await ContextStorage.run(async () => {
+          ContextStorage.set('CURRENT_USER', verifiedUser);
+          await expect(service.verifySetup({ code: code as unknown as string })).rejects.toMatchObject({
+            code: AuthErrorCode.VALIDATION_FAILED,
+            message: 'Verification code is required',
+          });
+        });
+
         expect(mockPhoneVerificationService.verifyPhoneWithCodeBySub).not.toHaveBeenCalled();
+        expect(createDeviceMock).not.toHaveBeenCalled();
+        expect(enableMFAMock).not.toHaveBeenCalled();
+      });
+
+      it('preserves an NAuthException from verifyPhoneWithCodeBySub and creates no device', async () => {
+        const original = new NAuthException(AuthErrorCode.VERIFICATION_TOO_MANY_ATTEMPTS, 'Too many attempts');
+        mockPhoneVerificationService.verifyPhoneWithCodeBySub.mockRejectedValue(original);
+
+        await ContextStorage.run(async () => {
+          ContextStorage.set('CURRENT_USER', verifiedUser);
+          await expect(service.verifySetup({ code: '123456' })).rejects.toBe(original);
+        });
+
+        expect(createDeviceMock).not.toHaveBeenCalled();
+        expect(enableMFAMock).not.toHaveBeenCalled();
+      });
+
+      it('throws VALIDATION_FAILED when phoneVerificationService is unavailable, even with a verified phone', async () => {
+        const noVerification = new SMSMFAProviderService(
+          mockMfaDeviceRepository,
+          mockUserRepository,
+          mockConfig,
+          mockLogger,
+          {},
+          undefined,
+          mockChallengeService,
+          mockAuditService,
+          mockClientInfoService,
+        );
+        (noVerification as any).getCurrentUserOrThrow = jest.fn().mockReturnValue(verifiedUser);
+        (noVerification as any).createDevice = createDeviceMock;
+        (noVerification as any).enableMFAForUser = enableMFAMock;
+
+        await ContextStorage.run(async () => {
+          ContextStorage.set('CURRENT_USER', verifiedUser);
+          await expect(noVerification.verifySetup({ code: '123456' })).rejects.toMatchObject({
+            code: AuthErrorCode.VALIDATION_FAILED,
+          });
+        });
+
+        expect(createDeviceMock).not.toHaveBeenCalled();
+        expect(enableMFAMock).not.toHaveBeenCalled();
       });
     });
 
@@ -649,7 +758,7 @@ describe('SMSMFAProviderService', () => {
 
       await ContextStorage.run(async () => {
         ContextStorage.set('CURRENT_USER', staleContextUser);
-        await service.verifySetup({ code: '' });
+        await service.verifySetup({ code: '123456' });
       });
 
       expect(mockUserRepository.findOne).toHaveBeenCalledWith({ where: { id: 1 } });
@@ -667,7 +776,7 @@ describe('SMSMFAProviderService', () => {
 
       await ContextStorage.run(async () => {
         ContextStorage.set('CURRENT_USER', verifiedUser);
-        await expect(service.verifySetup({ code: '' })).rejects.toMatchObject({
+        await expect(service.verifySetup({ code: '123456' })).rejects.toMatchObject({
           code: AuthErrorCode.PHONE_REQUIRED,
         });
       });
@@ -680,7 +789,7 @@ describe('SMSMFAProviderService', () => {
 
       await ContextStorage.run(async () => {
         ContextStorage.set('CURRENT_USER', verifiedUser);
-        await expect(service.verifySetup({ phoneNumber: '+9999999999', code: '' })).rejects.toMatchObject({
+        await expect(service.verifySetup({ phoneNumber: '+9999999999', code: '123456' })).rejects.toMatchObject({
           code: AuthErrorCode.VALIDATION_FAILED,
         });
       });
@@ -696,7 +805,7 @@ describe('SMSMFAProviderService', () => {
 
       await ContextStorage.run(async () => {
         ContextStorage.set('CURRENT_USER', verifiedUser);
-        const result = await service.verifySetup({ code: '' });
+        const result = await service.verifySetup({ code: '123456' });
         expect(result).toBe(55);
       });
 
@@ -716,7 +825,7 @@ describe('SMSMFAProviderService', () => {
 
       await ContextStorage.run(async () => {
         ContextStorage.set('CURRENT_USER', verifiedUser);
-        await service.verifySetup({ code: '' });
+        await service.verifySetup({ code: '123456' });
       });
 
       expect(mockMfaDeviceRepository.update).not.toHaveBeenCalled();

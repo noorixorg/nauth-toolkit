@@ -285,6 +285,10 @@ if (response.challengeName) {
 
 ### Setting Up SMS MFA
 
+:::note
+SMS and email setup always send a verification code to confirm control of the number or mailbox, even if it is already verified on the account. Submit the code to `respondToChallenge` (or `verifyMfaSetup` when signed in) to finish enrolment.
+:::
+
 ```typescript
 import { requiresPhoneCollection } from '@nauth-toolkit/client';
 
@@ -296,27 +300,16 @@ const phoneNumber = requiresPhoneCollection(challenge) ? await askUserForPhone()
 //    Call again with a different phoneNumber to change the number, or with none to resend.
 const { setupData } = await client.getSetupData(session, 'sms', phoneNumber ? { phoneNumber } : undefined);
 
-// May auto-complete if the phone on file is already verified and no phoneNumber was passed
-if (setupData.autoCompleted) {
-  // Already set up, complete challenge
-  await client.respondToChallenge({
-    session,
-    type: 'MFA_SETUP_REQUIRED',
-    method: 'sms',
-    setupData: { deviceId: setupData.deviceId },
-  });
-} else {
-  // Need to verify code
-  // setupData: { maskedPhone: '+1***5678' }
+// A code is always sent, even if the phone on file is already verified
+// setupData: { maskedPhone: '+1***5678' }
 
-  // User receives SMS and enters code. Verifying also marks the phone verified on the account.
-  await client.respondToChallenge({
-    session,
-    type: 'MFA_SETUP_REQUIRED',
-    method: 'sms',
-    setupData: { code: '123456' },
-  });
-}
+// User receives SMS and enters code. Verifying also marks the phone verified on the account.
+await client.respondToChallenge({
+  session,
+  type: 'MFA_SETUP_REQUIRED',
+  method: 'sms',
+  setupData: { code: '123456' },
+});
 ```
 
 Errors from `getSetupData()` for SMS: `PHONE_REQUIRED` (no phone on file and none passed), `INVALID_PHONE_FORMAT` (not E.164), `PHONE_EXISTS` (number belongs to another account), `RATE_LIMIT_RESEND` (resend too soon). See [SMS MFA > Forced Setup](/docs/guides/mfa/sms#forced-setup-required-enforcement).
@@ -464,13 +457,9 @@ const result = await client.setupMfaDevice('sms', {
   deviceName: 'Work phone',
 });
 
-if (result.setupData.autoCompleted) {
-  // That number was already verified on the account — nothing more to do
-  // result.setupData: { deviceId, autoCompleted: true }
-} else {
-  // A code was sent; result.setupData: { maskedPhone: '+1***4567' }
-  await client.verifyMfaSetup('sms', { code: '123456' }, 'Work phone');
-}
+// A code is always sent, even if the number is already verified on the account
+// result.setupData: { maskedPhone: '+1***4567' }
+await client.verifyMfaSetup('sms', { code: '123456' }, 'Work phone');
 ```
 
 Which methods you can offer at all comes from the server:
@@ -555,16 +544,11 @@ displayBackupCodes(codes);
       }
       @case ('sms') {
         <div class="sms-setup">
-          @if (autoCompleted) {
-            <p>Your phone number is already verified.</p>
-            <button (click)="completeAutoSetup()">Continue</button>
-          } @else {
-            <p>Enter the code sent to {{ maskedPhone }}</p>
-            <form (ngSubmit)="verifySms()">
-              <input [(ngModel)]="code" placeholder="Enter code" />
-              <button [disabled]="loading">Verify</button>
-            </form>
-          }
+          <p>Enter the code sent to {{ maskedPhone }}</p>
+          <form (ngSubmit)="verifySms()">
+            <input [(ngModel)]="code" placeholder="Enter code" />
+            <button [disabled]="loading">Verify</button>
+          </form>
         </div>
       }
       @case ('passkey') {
@@ -582,8 +566,6 @@ export class MfaSetupComponent implements OnInit {
   qrCode = '';
   manualKey = '';
   maskedPhone = '';
-  autoCompleted = false;
-  deviceId?: number;
   code = '';
   loading = false;
 
@@ -622,12 +604,7 @@ export class MfaSetupComponent implements OnInit {
         this.qrCode = data.qrCode;
         this.manualKey = data.manualEntryKey;
       } else if (this.selectedMethod === 'sms') {
-        if (data.autoCompleted) {
-          this.autoCompleted = true;
-          this.deviceId = data.deviceId;
-        } else {
-          this.maskedPhone = data.maskedPhone;
-        }
+        this.maskedPhone = data.maskedPhone;
       }
     } finally {
       this.loading = false;
@@ -640,10 +617,6 @@ export class MfaSetupComponent implements OnInit {
 
   verifySms() {
     this.completeSetup({ code: this.code });
-  }
-
-  completeAutoSetup() {
-    this.completeSetup({ deviceId: this.deviceId });
   }
 
   async setupPasskey(): Promise<void> {

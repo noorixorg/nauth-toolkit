@@ -998,14 +998,7 @@ Response structure varies by method:
 **SMS Response:**
 
 ```typescript
-// No setupData.phoneNumber and phone on file already verified (auto-completed):
-{
-  setupData: {
-    deviceId: number;
-    autoCompleted: true;
-  }
-}
-// setupData.phoneNumber supplied, or phone on file not verified (code sent):
+// A code is always sent (a supplied phoneNumber is saved unverified first):
 {
   setupData: {
     maskedPhone: string; // Masked phone number (e.g., '***-***-7890')
@@ -1018,14 +1011,7 @@ SMS accepts `setupData: { phoneNumber?: string, deviceName?: string }`. `phoneNu
 **Email Response:**
 
 ```typescript
-// If email already verified (auto-completed):
-{
-  setupData: {
-    deviceId: number;
-    autoCompleted: true;
-  }
-}
-// If email not verified (code sent):
+// A code is always sent, even if the email is already verified:
 {
   setupData: {
     maskedEmail: string; // Masked email address (e.g., 'u***r@example.com')
@@ -1154,8 +1140,7 @@ async setupSMS(@CurrentUser() user: IUser, @Body() body: { phoneNumber: string; 
       deviceName: body.deviceName,   // Optional: 'My iPhone'
     },
   });
-  // If phone verified: result.setupData = { deviceId, autoCompleted: true }
-  // If phone not verified: result.setupData = { maskedPhone: '***-***-7890' }
+  // A code is always sent: result.setupData = { maskedPhone: '***-***-7890' }
   return result;
 }
 ```
@@ -1214,8 +1199,7 @@ async setupEmail(@CurrentUser() user: IUser, @Body() body: { email?: string; dev
       deviceName: body.deviceName,     // Optional: 'My Email'
     },
   });
-  // If email verified: result.setupData = { deviceId, autoCompleted: true }
-  // If email not verified: result.setupData = { maskedEmail: 'u***r@example.com' }
+  // A code is always sent: result.setupData = { maskedEmail: 'u***r@example.com' }
   return result;
 }
 ```

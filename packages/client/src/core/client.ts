@@ -617,8 +617,8 @@ export class NAuthClient {
    *
    * Returns method-specific setup information:
    * - TOTP: { secret, qrCode, manualEntryKey }
-   * - SMS: { maskedPhone } (code sent) or { deviceId, autoCompleted: true }
-   * - Email: { maskedEmail } or { deviceId, autoCompleted: true }
+   * - SMS: { maskedPhone } (a verification code is always sent)
+   * - Email: { maskedEmail } (a verification code is always sent)
    * - Passkey: WebAuthn registration options
    *
    * For SMS, pass `{ phoneNumber }` (E.164) when the challenge has `requiresPhoneCollection: 'true'`
@@ -801,8 +801,8 @@ export class NAuthClient {
    *
    * Returns method-specific setup information:
    * - TOTP: { secret, qrCode, manualEntryKey }
-   * - SMS: { maskedPhone } or { deviceId, autoCompleted: true }
-   * - Email: { maskedEmail } or { deviceId, autoCompleted: true }
+   * - SMS: { maskedPhone } (a verification code is always sent)
+   * - Email: { maskedEmail } (a verification code is always sent)
    * - Passkey: WebAuthn registration options
    *
    * @param method - MFA method to set up

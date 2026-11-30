@@ -70,12 +70,13 @@ export class EmailMFAProviderService extends BaseMFAProviderService {
   /**
    * Setup Email MFA for user
    *
-   * Sends verification code to email address, or auto-completes setup if email is already verified.
-   * User must verify code to complete setup (unless email is already verified).
+   * Always sends a verification code to the email address. The user must return that code
+   * to `verifySetup()` to complete enrolment — there is no auto-complete path, so a code is
+   * sent even when the account's primary email is already verified.
    *
    * @param user - User setting up Email MFA
    * @param setupData - Setup data (must be SetupEmailMFADTO)
-   * @returns Setup result with deviceId if auto-completed, or maskedEmail if code was sent
+   * @returns The masked email the code was sent to
    * @throws {NAuthException} If Email is not enabled or email verification service unavailable
    *
    * @example
@@ -84,11 +85,10 @@ export class EmailMFAProviderService extends BaseMFAProviderService {
    *   email: 'user@example.com',
    *   deviceName: 'My Email'
    * });
-   * // If email verified: { deviceId: 123, autoCompleted: true }
-   * // If email not verified: { maskedEmail: 'u***r@example.com' } (Email code sent)
+   * // { maskedEmail: 'u***r@example.com' } (Email code sent)
    * ```
    */
-  async setup(setupData?: unknown): Promise<{ deviceId: number; autoCompleted: true } | { maskedEmail: string }> {
+  async setup(setupData?: unknown): Promise<{ maskedEmail: string }> {
     const user = this.getCurrentUserOrThrow();
     this.logger?.log?.(`Setting up Email MFA for user: ${user.sub}`);
 
@@ -99,7 +99,6 @@ export class EmailMFAProviderService extends BaseMFAProviderService {
 
     const dto = setupData as SetupEmailMFADTO | undefined;
     const userEntity = user as unknown as Record<string, unknown>;
-    const isEmailVerified = (userEntity.isEmailVerified as boolean) || false;
 
     // Get email address from setupData or user object
     const email = dto?.email || (userEntity.email as string | undefined);
@@ -112,24 +111,15 @@ export class EmailMFAProviderService extends BaseMFAProviderService {
     }
 
     // ============================================================================
-    // Special case: If email is already verified, auto-complete MFA setup
-    // No Email code needed - create device directly
+    // Always send a verification code and require the user to enter it.
+    //
+    // SECURITY: enrolment must prove the caller controls this mailbox, even when the
+    // account's primary email is already verified. A verified primary email only means
+    // the address was confirmed once at signup — it is not evidence that whoever is
+    // driving this MFA setup (possibly an attacker holding only the password) can read
+    // mail sent to it now. Auto-completing on `isEmailVerified` let such a caller enrol
+    // a device and be issued tokens without ever receiving a code.
     // ============================================================================
-    if (isEmailVerified) {
-      this.logger?.log?.(`Email already verified for user ${user.sub}, auto-completing Email MFA setup`);
-      // Auto-create MFA device without code verification
-      const deviceId = await this.verifySetup(
-        {
-          email,
-          code: '', // Code not needed when email is verified
-        },
-        dto?.deviceName,
-      );
-      return { deviceId, autoCompleted: true };
-    }
-
-    // Email not verified - send Email verification code
-    // Check if email verification service is available
     if (!this.emailVerificationService) {
       throw new NAuthException(
         AuthErrorCode.VALIDATION_FAILED,
@@ -137,10 +127,12 @@ export class EmailMFAProviderService extends BaseMFAProviderService {
       );
     }
 
-    // Send Email verification code (email not verified, so code is required)
-    // Link verification token to challenge session if provided in setupData
+    // Send the Email verification code. `skipAlreadyVerifiedCheck` lets the code go out
+    // even when the primary email is already verified (the normal MFA-setup case); the
+    // user still has to return the code to `verifySetup()`.
     const sendDto = new SendVerificationEmailDTO();
     sendDto.sub = user.sub;
+    sendDto.skipAlreadyVerifiedCheck = true;
     const setupDataWithSession = setupData as (SetupEmailMFADTO & { challengeSessionId?: number }) | undefined;
     if (setupDataWithSession?.challengeSessionId) {
       sendDto.challengeSessionId = setupDataWithSession.challengeSessionId;
@@ -187,7 +179,6 @@ export class EmailMFAProviderService extends BaseMFAProviderService {
     const userEntity = user as unknown as Record<string, unknown>;
     const userId = userEntity.id as number;
     const userMfaEnabled = (userEntity.mfaEnabled as boolean) || false;
-    const isEmailVerified = (userEntity.isEmailVerified as boolean) || false;
 
     // Get email address from dto or fall back to user object
     // This ensures email is always stored in the device, even if dto.email is undefined
@@ -201,45 +192,42 @@ export class EmailMFAProviderService extends BaseMFAProviderService {
     }
 
     // ============================================================================
-    // Special case: If email is already verified, skip code verification
-    // This improves UX by avoiding redundant Email verification after email verification
+    // Verify the Email code — ALWAYS, whatever the account's email-verified state.
+    //
+    // SECURITY: this is the second factor. Skipping it when `isEmailVerified` was true
+    // let a caller with only the password enrol a device and obtain tokens with no code.
+    // `verifyEmailWithCode` checks the submitted code against a live token regardless of
+    // verified state, so it is safe to run unconditionally.
     // ============================================================================
-    if (!isEmailVerified) {
-      // Email not verified - verify Email code (this will also mark email as verified)
-      if (!this.emailVerificationService) {
-        throw new NAuthException(
-          AuthErrorCode.VALIDATION_FAILED,
-          'Email verification service is not available. Email provider must be configured.',
-        );
-      }
-
-      if (!dto.code || dto.code.trim() === '') {
-        throw new NAuthException(AuthErrorCode.VALIDATION_FAILED, 'Verification code is required');
-      }
-
-      try {
-        // Verify email with code - this will mark email as verified in the database
-        const verifyDto = new VerifyEmailWithCodeDTO();
-        verifyDto.email = user.email;
-        verifyDto.code = dto.code;
-        await this.emailVerificationService.verifyEmailWithCode(verifyDto);
-        this.logger?.log?.(
-          `Email verified during Email MFA setup for user ${user.sub} - email is now marked as verified in database`,
-        );
-      } catch (error) {
-        // Re-throw with more specific error message
-        const errorMessage = error instanceof Error ? error.message : 'Unknown error';
-        this.logger?.error?.(
-          `Failed to verify email during Email MFA setup for user ${user.sub}: ${errorMessage}`,
-          error,
-        );
-        throw new NAuthException(AuthErrorCode.VERIFICATION_CODE_INVALID, 'Invalid Email code');
-      }
-    } else {
-      // Email already verified - skip code verification
-      this.logger?.log?.(
-        `Email already verified for user ${user.sub}, skipping Email code verification during MFA setup`,
+    if (!this.emailVerificationService) {
+      throw new NAuthException(
+        AuthErrorCode.VALIDATION_FAILED,
+        'Email verification service is not available. Email provider must be configured.',
       );
+    }
+
+    if (!dto.code || dto.code.trim() === '') {
+      throw new NAuthException(AuthErrorCode.VALIDATION_FAILED, 'Verification code is required');
+    }
+
+    try {
+      // Verify email with code - this will mark email as verified in the database
+      const verifyDto = new VerifyEmailWithCodeDTO();
+      verifyDto.email = user.email;
+      verifyDto.code = dto.code;
+      await this.emailVerificationService.verifyEmailWithCode(verifyDto);
+      this.logger?.log?.(`Email code verified during Email MFA setup for user ${user.sub}`);
+    } catch (error) {
+      // Preserve specific codes (expired, too many attempts); wrap only unknown errors
+      if (error instanceof NAuthException) {
+        throw error;
+      }
+      const errorMessage = error instanceof Error ? error.message : 'Unknown error';
+      this.logger?.error?.(
+        `Failed to verify email during Email MFA setup for user ${user.sub}: ${errorMessage}`,
+        error,
+      );
+      throw new NAuthException(AuthErrorCode.VERIFICATION_CODE_INVALID, 'Invalid Email code');
     }
 
     // ============================================================================

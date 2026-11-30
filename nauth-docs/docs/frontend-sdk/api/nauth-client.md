@@ -523,8 +523,8 @@ async getSetupData(session: string, method: MFAMethod, setupData?: Record<string
 | Method    | Input (`setupData`)                 | Response structure                                        |
 | --------- | ----------------------------------- | --------------------------------------------------------- |
 | `totp`    | none                                | `{ secret, qrCode, manualEntryKey, issuer, accountName }` |
-| `sms`     | `{ phoneNumber?, deviceName? }`     | `{ maskedPhone }` or `{ deviceId, autoCompleted: true }`  |
-| `email`   | none                                | `{ maskedEmail }` or `{ deviceId, autoCompleted: true }`  |
+| `sms`     | `{ phoneNumber?, deviceName? }`     | `{ maskedPhone }`                                         |
+| `email`   | none                                | `{ maskedEmail }`                                         |
 | `passkey` | none                                | WebAuthn registration options                             |
 
 For SMS, `phoneNumber` (E.164) is required when the account has no phone; the challenge then carries `requiresPhoneCollection: 'true'` (see [`requiresPhoneCollection()`](./utilities/challenge-helpers#requiresphonecollection)). The number is saved to the account and verified by the code. Calling again with a different `phoneNumber` changes the number; calling again without `setupData` resends the code. Errors: `PHONE_REQUIRED`, `INVALID_PHONE_FORMAT`, `PHONE_EXISTS`, `RATE_LIMIT_RESEND`.
@@ -1363,8 +1363,7 @@ const result = await client.setupMfaDevice('sms', {
   phoneNumber: '+15551234567',
   deviceName: 'Work phone',
 });
-// { setupData: { maskedPhone: '+1***4567' } }
-// or { setupData: { deviceId, autoCompleted: true } } if already verified on the account
+// { setupData: { maskedPhone: '+1***4567' } } — a code is always sent, even if the number is already verified
 ```
 
 ---

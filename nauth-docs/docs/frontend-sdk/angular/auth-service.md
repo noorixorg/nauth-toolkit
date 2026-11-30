@@ -331,7 +331,7 @@ async getSetupData(session: string, method: string, setupData?: Record<string, u
 async initSmsSetup(phoneNumber?: string) {
   // phoneNumber is collected from the user when requiresPhoneCollection(challenge) is true
   const { setupData } = await this.auth.getSetupData(session, 'sms', phoneNumber ? { phoneNumber } : undefined);
-  // setupData: { maskedPhone } (code sent) or { autoCompleted: true, deviceId }
+  // setupData: { maskedPhone } (a code is always sent)
 }
 ```
 

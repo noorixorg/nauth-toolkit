@@ -816,8 +816,8 @@ export class AuthService {
    *
    * Returns method-specific setup information:
    * - TOTP: { secret, qrCode, manualEntryKey }
-   * - SMS: { maskedPhone } or { deviceId, autoCompleted: true }
-   * - Email: { maskedEmail } or { deviceId, autoCompleted: true }
+   * - SMS: { maskedPhone } (a verification code is always sent)
+   * - Email: { maskedEmail } (a verification code is always sent)
    * - Passkey: WebAuthn registration options
    *
    * @param method - MFA method to set up

@@ -493,29 +493,15 @@ POST /auth/challenge/setup-data
 
 **Possible responses:**
 
-| Scenario | Response |
-| --- | --- |
-| Email already verified | `{ "setupData": { "autoCompleted": true, "deviceId": 42 } }` |
-| Email not yet verified | `{ "setupData": { "maskedEmail": "j***@example.com" } }` — code sent |
+A code is always sent, and the response is always `{ "setupData": { "maskedEmail": "j***@example.com" } }`.
 
-:::tip[Auto-completion]
-If the user already verified their email during signup, the setup auto-completes — no additional code is needed. The frontend can proceed directly to the respond-challenge step with the `deviceId`.
+:::note[Code always required]
+A verification code is always emailed to confirm the user controls the mailbox, even when the email is already verified on the account. Setup completes only after the code is submitted.
 :::
 
 ### Complete the challenge
 
-**If auto-completed:**
-
-```json
-{
-  "session": "a21b654c-2746-4168-acee-c175083a65cd",
-  "type": "MFA_SETUP_REQUIRED",
-  "method": "email",
-  "setupData": { "deviceId": 42 }
-}
-```
-
-**If code verification needed:**
+Submit the emailed code:
 
 ```json
 {
@@ -526,7 +512,7 @@ If the user already verified their email during signup, the setup auto-completes
 }
 ```
 
-Both are sent to `POST /auth/respond-challenge`. On success, tokens are issued.
+This is sent to `POST /auth/respond-challenge`. On success, tokens are issued.
 
 ## What's Next
 

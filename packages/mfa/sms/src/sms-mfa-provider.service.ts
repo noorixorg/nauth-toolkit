@@ -72,8 +72,9 @@ export class SMSMFAProviderService extends BaseMFAProviderService {
   /**
    * Setup SMS MFA for user
    *
-   * Resolves the phone number to enrol and either auto-completes (phone on file already
-   * verified and no different number supplied) or sends a verification code.
+   * Resolves the phone number to enrol and always sends a verification code; the user must
+   * return that code to `verifySetup()` to complete enrolment. There is no auto-complete
+   * path, so a code is sent even when the phone on file is already verified.
    *
    * When `setupData.phoneNumber` is supplied it is saved to the account through
    * `PhoneVerificationService.setPhoneAndSendVerification()` (E.164 check, uniqueness,
@@ -84,17 +85,16 @@ export class SMSMFAProviderService extends BaseMFAProviderService {
    * no phone (email-only or social signup).
    *
    * @param setupData - Setup data (SetupSMSMFADTO, plus `challengeSessionId` when called from a challenge)
-   * @returns Setup result with deviceId if auto-completed, or maskedPhone if code was sent
+   * @returns The masked phone the code was sent to
    * @throws {NAuthException} VALIDATION_FAILED | PHONE_REQUIRED | INVALID_PHONE_FORMAT | PHONE_EXISTS | RATE_LIMIT_SMS | RATE_LIMIT_RESEND
    *
    * @example
    * ```typescript
    * const result = await provider.setup({ phoneNumber: '+14155552671', deviceName: 'My Phone' });
-   * // Phone on file verified, no number supplied: { deviceId: 123, autoCompleted: true }
-   * // Otherwise: { maskedPhone: '+1***2671' } (SMS code sent)
+   * // { maskedPhone: '+1***2671' } (SMS code sent)
    * ```
    */
-  async setup(setupData?: unknown): Promise<{ deviceId: number; autoCompleted: true } | { maskedPhone: string }> {
+  async setup(setupData?: unknown): Promise<{ maskedPhone: string }> {
     const user = this.getCurrentUserOrThrow();
     this.logger?.log?.(`Setting up SMS MFA for user: ${user.sub}`);
 
@@ -105,7 +105,6 @@ export class SMSMFAProviderService extends BaseMFAProviderService {
 
     const dto = setupData as (SetupSMSMFADTO & { challengeSessionId?: number }) | undefined;
     const userEntity = user as unknown as Record<string, unknown>;
-    const isPhoneVerified = (userEntity.isPhoneVerified as boolean) || false;
     const currentPhone = (userEntity.phone as string | null | undefined) || undefined;
     const suppliedPhone =
       typeof dto?.phoneNumber === 'string' && dto.phoneNumber.trim() !== ''
@@ -120,15 +119,10 @@ export class SMSMFAProviderService extends BaseMFAProviderService {
       );
     }
 
-    // ============================================================================
-    // Auto-complete: phone on file is verified and the caller did not ask for a
-    // different number. No SMS code needed - create device directly.
-    // ============================================================================
-    if (isPhoneVerified && targetPhone === currentPhone) {
-      this.logger?.log?.(`Phone already verified for user ${user.sub}, auto-completing SMS MFA setup`);
-      const deviceId = await this.verifySetup({ code: '' }, dto?.deviceName);
-      return { deviceId, autoCompleted: true };
-    }
+    // SECURITY: no auto-complete. A code is always sent and must be returned to
+    // `verifySetup()`, even when the phone on file is already verified. Auto-completing on
+    // `isPhoneVerified` let a caller with only the password enrol an SMS device and obtain
+    // tokens with no code.
 
     // Check if phone verification service is available
     if (!this.phoneVerificationService) {
@@ -164,10 +158,13 @@ export class SMSMFAProviderService extends BaseMFAProviderService {
     }
 
     // ============================================================================
-    // No number supplied, phone on file not verified: send (or resend) to it
+    // No number supplied: send (or resend) a code to the phone on file.
+    // `skipAlreadyVerifiedCheck` lets the code go out even when that phone is already
+    // verified (the normal MFA-setup case); the user still returns it to verifySetup().
     // ============================================================================
     const sendDto = new SendVerificationSMSDTO();
     sendDto.sub = user.sub;
+    sendDto.skipAlreadyVerifiedCheck = true;
     sendDto.challengeSessionId = dto?.challengeSessionId;
     await this.phoneVerificationService.sendVerificationSMS(sendDto);
 
@@ -211,53 +208,43 @@ export class SMSMFAProviderService extends BaseMFAProviderService {
     const userEntity = user as unknown as Record<string, unknown>;
     const userId = userEntity.id as number;
     const userMfaEnabled = (userEntity.mfaEnabled as boolean) || false;
-    const isPhoneVerified = (userEntity.isPhoneVerified as boolean) || false;
 
     // ============================================================================
-    // Special case: If phone is already verified, skip code verification
-    // This improves UX by avoiding redundant SMS verification after phone verification
+    // Verify the SMS code — ALWAYS, whatever the account's phone-verified state.
+    //
+    // SECURITY: this is the second factor. Skipping it when `isPhoneVerified` was true
+    // let a caller with only the password enrol a device and obtain tokens with no code.
+    // `verifyPhoneWithCodeBySub` checks the submitted code against a live token regardless
+    // of verified state, so it is safe to run unconditionally.
     // ============================================================================
-    if (!isPhoneVerified) {
-      // Phone not verified - verify SMS code (this will also mark phone as verified)
-      if (!this.phoneVerificationService) {
-        throw new NAuthException(
-          AuthErrorCode.VALIDATION_FAILED,
-          'Phone verification service is not available. SMS provider must be configured.',
-        );
-      }
-
-      if (!dto?.code || dto.code.trim() === '') {
-        throw new NAuthException(AuthErrorCode.VALIDATION_FAILED, 'Verification code is required');
-      }
-
-      try {
-        // Verify phone with code - this will mark phone as verified in the database.
-        // Scope the lookup to the challenge session when the code was issued for one.
-        const verifyDto = new VerifyPhoneWithCodeBySubDTO();
-        verifyDto.sub = user.sub;
-        verifyDto.code = dto.code;
-        verifyDto.challengeSessionId = dto.challengeSessionId;
-        await this.phoneVerificationService.verifyPhoneWithCodeBySub(verifyDto);
-        this.logger?.log?.(
-          `Phone verified during SMS MFA setup for user ${user.sub} - phone is now marked as verified in database`,
-        );
-      } catch (error) {
-        const errorMessage = error instanceof Error ? error.message : 'Unknown error';
-        this.logger?.error?.(
-          `Failed to verify phone during SMS MFA setup for user ${user.sub}: ${errorMessage}`,
-          error,
-        );
-        // Preserve specific codes (expired, too many attempts, phone required); wrap only unknown errors
-        if (error instanceof NAuthException) {
-          throw error;
-        }
-        throw new NAuthException(AuthErrorCode.VERIFICATION_CODE_INVALID, 'Invalid SMS code');
-      }
-    } else {
-      // Phone already verified - skip code verification
-      this.logger?.log?.(
-        `Phone already verified for user ${user.sub}, skipping SMS code verification during MFA setup`,
+    if (!this.phoneVerificationService) {
+      throw new NAuthException(
+        AuthErrorCode.VALIDATION_FAILED,
+        'Phone verification service is not available. SMS provider must be configured.',
       );
+    }
+
+    if (!dto?.code || dto.code.trim() === '') {
+      throw new NAuthException(AuthErrorCode.VALIDATION_FAILED, 'Verification code is required');
+    }
+
+    try {
+      // Verify phone with code - this will mark phone as verified in the database.
+      // Scope the lookup to the challenge session when the code was issued for one.
+      const verifyDto = new VerifyPhoneWithCodeBySubDTO();
+      verifyDto.sub = user.sub;
+      verifyDto.code = dto.code;
+      verifyDto.challengeSessionId = dto.challengeSessionId;
+      await this.phoneVerificationService.verifyPhoneWithCodeBySub(verifyDto);
+      this.logger?.log?.(`SMS code verified during SMS MFA setup for user ${user.sub}`);
+    } catch (error) {
+      const errorMessage = error instanceof Error ? error.message : 'Unknown error';
+      this.logger?.error?.(`Failed to verify phone during SMS MFA setup for user ${user.sub}: ${errorMessage}`, error);
+      // Preserve specific codes (expired, too many attempts, phone required); wrap only unknown errors
+      if (error instanceof NAuthException) {
+        throw error;
+      }
+      throw new NAuthException(AuthErrorCode.VERIFICATION_CODE_INVALID, 'Invalid SMS code');
     }
 
     // ============================================================================

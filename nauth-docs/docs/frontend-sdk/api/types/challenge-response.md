@@ -96,8 +96,8 @@ MFA device setup completion.
 **Setup Data Structure by Method:**
 
 - **TOTP**: `{ secret: string, code: string }` - Both `secret` (from `getSetupData`) and `code` (from user) are required
-- **SMS**: `{ code: string }` or `{ deviceId: number }` (if auto-completed)
-- **Email**: `{ code: string }` or `{ deviceId: number }` (if auto-completed)
+- **SMS**: `{ code: string }` - the code texted by `getSetupData`
+- **Email**: `{ code: string }` - the code emailed by `getSetupData`
 - **Passkey**: `{ credential: Record<string, unknown> }` - WebAuthn credential from registration
 
 ### ForceChangePasswordResponse

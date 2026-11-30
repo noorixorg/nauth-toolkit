@@ -1193,7 +1193,8 @@ export class MFAService {
    *
    * Returns provider-specific setup data:
    * - TOTP: { secret, qrCode, manualEntryKey }
-   * - SMS: { maskedPhone } (code sent) or { deviceId, autoCompleted: true }
+   * - SMS: { maskedPhone } (a code is always sent; no auto-complete)
+   * - Email: { maskedEmail } (a code is always sent; no auto-complete)
    * - Passkey: WebAuthn registration options
    *
    * SMS accepts `setupData: { phoneNumber?, deviceName? }`. `phoneNumber` (E.164) is required when

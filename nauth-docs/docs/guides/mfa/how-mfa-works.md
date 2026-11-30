@@ -177,7 +177,7 @@ sequenceDiagram
 
 1. Login returns `MFA_SETUP_REQUIRED` with `allowedMethods`, plus `requiresPhoneCollection: "true"` when SMS is allowed and the account has no phone
 2. Frontend calls `/auth/challenge/setup-data` with the chosen method (and `setupData.phoneNumber` for SMS when the account has no phone)
-3. For email/SMS: if already verified, setup auto-completes; otherwise a code is sent. For SMS the number is saved to the account and verified by the code, see [SMS MFA > Forced Setup](/docs/guides/mfa/sms#forced-setup-required-enforcement)
+3. For email/SMS: a code is always sent, even if the email or phone is already verified. For SMS the number is saved to the account and verified by the code, see [SMS MFA > Forced Setup](/docs/guides/mfa/sms#forced-setup-required-enforcement)
 4. For TOTP: a QR code and manual entry key are returned
 5. For Passkey: WebAuthn registration options are returned
 6. User completes setup via `/auth/respond-challenge`
@@ -527,29 +527,18 @@ async onSubmit(code: string): Promise<void> {
 }
 ```
 
-**`mfa-setup.component.ts`** — handles `MFA_SETUP_REQUIRED` with method selection and auto-completion detection:
+**`mfa-setup.component.ts`** — handles `MFA_SETUP_REQUIRED` with method selection:
 
 ```typescript title="Angular — mfa-setup.component.ts (simplified)"
 // setupData is { phoneNumber } when the SMS phone form was shown first
 // (requiresPhoneCollection(challenge) is true: SMS allowed, no phone on file)
 private async startCodeSetup(method: 'email' | 'sms', setupData?: Record<string, unknown>): Promise<void> {
-  const { setupData: result } = await this.auth.getSetupData(this.challenge().session, method, setupData);
+  await this.auth.getSetupData(this.challenge().session, method, setupData);
 
-  if (result['autoCompleted']) {
-    // Email/phone already verified — complete immediately
-    await this.auth.respondToChallenge({
-      type: AuthChallenge.MFA_SETUP_REQUIRED,
-      session: this.challenge().session,
-      method,
-      setupData: { deviceId: setupData.deviceId },
-    });
-    this.router.navigate(['/dashboard']);
-  } else {
-    // Code sent — navigate to OTP entry
-    this.router.navigate(['/auth/challenge/mfa-setup-required/verify'], {
-      queryParams: { method },
-    });
-  }
+  // A code is always sent (even if the email/phone is already verified) — navigate to OTP entry
+  this.router.navigate(['/auth/challenge/mfa-setup-required/verify'], {
+    queryParams: { method },
+  });
 }
 ```
 

@@ -133,15 +133,37 @@ describe('EmailMFAProviderService', () => {
       });
     });
 
-    it('should auto-complete setup when email is already verified', async () => {
+    it('should NOT auto-complete when email is already verified: sends a code with skipAlreadyVerifiedCheck and returns maskedEmail', async () => {
       const verifiedUser = { ...mockUser, isEmailVerified: true };
-      (service as any).verifySetup = jest.fn().mockResolvedValue(123);
       (service as any).getCurrentUserOrThrow = jest.fn().mockReturnValue(verifiedUser);
+      (service as any).maskEmail = jest.fn().mockReturnValue('u***r@example.com');
+      const verifySetupSpy = jest.spyOn(service, 'verifySetup');
 
       await ContextStorage.run(async () => {
         ContextStorage.set('CURRENT_USER', verifiedUser);
         const result = await service.setup({ email: 'user@example.com' });
-        expect(result).toEqual({ deviceId: 123, autoCompleted: true });
+
+        expect(mockEmailVerificationService.sendVerificationEmail).toHaveBeenCalledTimes(1);
+        expect(mockEmailVerificationService.sendVerificationEmail).toHaveBeenCalledWith(
+          expect.objectContaining({ sub: 'user-123', skipAlreadyVerifiedCheck: true }),
+        );
+        expect(result).toEqual({ maskedEmail: 'u***r@example.com' });
+        expect(result).not.toHaveProperty('autoCompleted');
+        expect(result).not.toHaveProperty('deviceId');
+        expect(verifySetupSpy).not.toHaveBeenCalled();
+      });
+    });
+
+    it('should forward challengeSessionId to sendVerificationEmail', async () => {
+      (service as any).getCurrentUserOrThrow = jest.fn().mockReturnValue(mockUser);
+      (service as any).maskEmail = jest.fn().mockReturnValue('u***r@example.com');
+
+      await ContextStorage.run(async () => {
+        ContextStorage.set('CURRENT_USER', mockUser);
+        await service.setup({ email: 'user@example.com', challengeSessionId: 42 });
+        expect(mockEmailVerificationService.sendVerificationEmail).toHaveBeenCalledWith(
+          expect.objectContaining({ challengeSessionId: 42, skipAlreadyVerifiedCheck: true }),
+        );
       });
     });
 
@@ -191,21 +213,6 @@ describe('EmailMFAProviderService', () => {
       });
     });
 
-    it('should skip code verification when email is already verified', async () => {
-      const verifiedUser = { ...mockUser, isEmailVerified: true, id: 1 };
-      const mockDevice = { id: 123 } as BaseMFADevice;
-      (service as any).getCurrentUserOrThrow = jest.fn().mockReturnValue(verifiedUser);
-      (service as any).createDevice = jest.fn().mockResolvedValue(mockDevice);
-      (service as any).enableMFAForUser = jest.fn().mockResolvedValue(undefined);
-
-      await ContextStorage.run(async () => {
-        ContextStorage.set('CURRENT_USER', verifiedUser);
-        const result = await service.verifySetup({ email: 'user@example.com', code: '' });
-        expect(result).toBe(123);
-        expect(mockEmailVerificationService.verifyEmailWithCode).not.toHaveBeenCalled();
-      });
-    });
-
     it('should verify email code when email is not verified', async () => {
       (service as any).getCurrentUserOrThrow = jest.fn().mockReturnValue(mockUser);
       const mockDevice = { id: 123 } as BaseMFADevice;
@@ -226,6 +233,125 @@ describe('EmailMFAProviderService', () => {
       await ContextStorage.run(async () => {
         ContextStorage.set('CURRENT_USER', mockUser);
         await expect(service.verifySetup({ email: 'user@example.com', code: '' })).rejects.toThrow(NAuthException);
+      });
+    });
+
+    describe('MFA setup auth-bypass regression (verified email must not skip the code)', () => {
+      let verifiedUser: IUser;
+      let createDeviceMock: jest.Mock;
+      let enableMFAMock: jest.Mock;
+
+      beforeEach(() => {
+        verifiedUser = { ...mockUser, isEmailVerified: true };
+        createDeviceMock = jest.fn().mockResolvedValue({ id: 123 } as BaseMFADevice);
+        enableMFAMock = jest.fn().mockResolvedValue(undefined);
+        (service as any).getCurrentUserOrThrow = jest.fn().mockReturnValue(verifiedUser);
+        (service as any).createDevice = createDeviceMock;
+        (service as any).enableMFAForUser = enableMFAMock;
+      });
+
+      it('rejects a WRONG code with a verified email and creates no device / enables no MFA', async () => {
+        mockEmailVerificationService.verifyEmailWithCode.mockRejectedValue(new Error('bad code'));
+
+        await ContextStorage.run(async () => {
+          ContextStorage.set('CURRENT_USER', verifiedUser);
+          await expect(service.verifySetup({ email: 'user@example.com', code: '000000' })).rejects.toMatchObject({
+            code: AuthErrorCode.VERIFICATION_CODE_INVALID,
+          });
+        });
+
+        expect(mockEmailVerificationService.verifyEmailWithCode).toHaveBeenCalledTimes(1);
+        expect(createDeviceMock).not.toHaveBeenCalled();
+        expect(enableMFAMock).not.toHaveBeenCalled();
+        expect(mockMfaDeviceRepository.save).not.toHaveBeenCalled();
+      });
+
+      it('accepts a CORRECT code with a verified email, creates the device and enables MFA', async () => {
+        mockEmailVerificationService.verifyEmailWithCode.mockResolvedValue({ success: true } as never);
+
+        await ContextStorage.run(async () => {
+          ContextStorage.set('CURRENT_USER', verifiedUser);
+          const result = await service.verifySetup({ email: 'user@example.com', code: '123456' });
+          expect(result).toBe(123);
+        });
+
+        expect(mockEmailVerificationService.verifyEmailWithCode).toHaveBeenCalledWith(
+          expect.objectContaining({ email: 'user@example.com', code: '123456' }),
+        );
+        expect(createDeviceMock).toHaveBeenCalledTimes(1);
+        expect(enableMFAMock).toHaveBeenCalledTimes(1);
+      });
+
+      it.each([
+        ['empty', ''],
+        ['blank', '   '],
+        ['undefined', undefined],
+      ])('throws VALIDATION_FAILED for a %s code with a verified email (never auto-completes)', async (_label, code) => {
+        await ContextStorage.run(async () => {
+          ContextStorage.set('CURRENT_USER', verifiedUser);
+          await expect(
+            service.verifySetup({ email: 'user@example.com', code: code as unknown as string }),
+          ).rejects.toMatchObject({ code: AuthErrorCode.VALIDATION_FAILED, message: 'Verification code is required' });
+        });
+
+        expect(mockEmailVerificationService.verifyEmailWithCode).not.toHaveBeenCalled();
+        expect(createDeviceMock).not.toHaveBeenCalled();
+        expect(enableMFAMock).not.toHaveBeenCalled();
+      });
+
+      it('re-throws an NAuthException from verifyEmailWithCode unchanged and creates no device', async () => {
+        const original = new NAuthException(AuthErrorCode.VERIFICATION_TOO_MANY_ATTEMPTS, 'Too many attempts');
+        mockEmailVerificationService.verifyEmailWithCode.mockRejectedValue(original);
+
+        await ContextStorage.run(async () => {
+          ContextStorage.set('CURRENT_USER', verifiedUser);
+          await expect(service.verifySetup({ email: 'user@example.com', code: '123456' })).rejects.toBe(original);
+        });
+
+        expect(createDeviceMock).not.toHaveBeenCalled();
+        expect(enableMFAMock).not.toHaveBeenCalled();
+      });
+
+      it('wraps a plain Error from verifyEmailWithCode as VERIFICATION_CODE_INVALID', async () => {
+        mockEmailVerificationService.verifyEmailWithCode.mockRejectedValue(new Error('db exploded'));
+
+        await ContextStorage.run(async () => {
+          ContextStorage.set('CURRENT_USER', verifiedUser);
+          await expect(service.verifySetup({ email: 'user@example.com', code: '123456' })).rejects.toMatchObject({
+            code: AuthErrorCode.VERIFICATION_CODE_INVALID,
+            message: 'Invalid Email code',
+          });
+        });
+
+        expect(createDeviceMock).not.toHaveBeenCalled();
+        expect(enableMFAMock).not.toHaveBeenCalled();
+      });
+
+      it('throws VALIDATION_FAILED when emailVerificationService is unavailable, even with a verified email', async () => {
+        const noVerification = new EmailMFAProviderService(
+          mockMfaDeviceRepository,
+          mockUserRepository,
+          mockConfig,
+          mockLogger,
+          {},
+          undefined,
+          mockChallengeService,
+          mockAuditService,
+          mockClientInfoService,
+        );
+        (noVerification as any).getCurrentUserOrThrow = jest.fn().mockReturnValue(verifiedUser);
+        (noVerification as any).createDevice = createDeviceMock;
+        (noVerification as any).enableMFAForUser = enableMFAMock;
+
+        await ContextStorage.run(async () => {
+          ContextStorage.set('CURRENT_USER', verifiedUser);
+          await expect(noVerification.verifySetup({ email: 'user@example.com', code: '123456' })).rejects.toMatchObject({
+            code: AuthErrorCode.VALIDATION_FAILED,
+          });
+        });
+
+        expect(createDeviceMock).not.toHaveBeenCalled();
+        expect(enableMFAMock).not.toHaveBeenCalled();
       });
     });
   });

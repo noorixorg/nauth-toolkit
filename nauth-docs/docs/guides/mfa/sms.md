@@ -42,8 +42,12 @@ A phone number on the account is **not** a prerequisite. If the user has none (e
 
 | `signup.verificationMethod` | Phone at SMS setup time |
 | --- | --- |
-| `'phone'` or `'both'` | Already verified during signup (or collected by `VERIFY_PHONE`). Setup auto-completes without a code. |
+| `'phone'` or `'both'` | Already verified during signup (or collected by `VERIFY_PHONE`). Setup still sends a code to confirm the user holds the number. |
 | `'email'` or `'none'` | Not on file. The user supplies it in `setupData.phoneNumber` and verifies it with the code. |
+
+:::note[Code always required]
+A verification code is always texted to confirm the user holds the number, even when the phone is already verified on the account. Setup completes only after the code is submitted.
+:::
 
 ## Step 1: Install
 
@@ -334,8 +338,7 @@ POST /auth/mfa/setup-data
 | Scenario | Response |
 | --- | --- |
 | `phoneNumber` supplied | Number saved to the account (unverified), code sent: `{ "setupData": { "maskedPhone": "+1***2671" } }` |
-| No `phoneNumber`, phone on file already verified | `{ "setupData": { "autoCompleted": true, "deviceId": 43 } }`. MFA is enabled, skip the verify step. |
-| No `phoneNumber`, phone on file not verified | Code sent to the phone on file: `{ "setupData": { "maskedPhone": "+1***2671" } }` |
+| No `phoneNumber`, phone on file (verified or not) | Code sent to the phone on file: `{ "setupData": { "maskedPhone": "+1***2671" } }` |
 | No `phoneNumber`, no phone on file | `PHONE_REQUIRED` error |
 | `phoneNumber` not E.164 | `INVALID_PHONE_FORMAT` error |
 | `phoneNumber` already on another account | `PHONE_EXISTS` error, unless `signup.allowDuplicatePhones` is `true` |
@@ -384,11 +387,7 @@ const handleSetupSms = async (phoneNumber?: string) => {
     body: JSON.stringify({ methodName: 'sms', setupData: phoneNumber ? { phoneNumber } : undefined }),
   }).then(r => r.json());
 
-  if (setupData.autoCompleted) {
-    // Phone was already verified — MFA is enabled, nothing more to do
-    return;
-  }
-
+  // A code is always sent, even if the phone on file is already verified
   setMaskedPhone(setupData.maskedPhone);
   setShowCodeInput(true);
 };
@@ -536,8 +535,7 @@ POST /auth/challenge/setup-data
 | Scenario | Response |
 | --- | --- |
 | `phoneNumber` supplied | Number saved to the account (unverified), code sent: `{ "setupData": { "maskedPhone": "+1***2671" } }` |
-| No `phoneNumber`, phone on file already verified | `{ "setupData": { "autoCompleted": true, "deviceId": 43 } }` |
-| No `phoneNumber`, phone on file not verified | Code sent to the phone on file: `{ "setupData": { "maskedPhone": "+1***2671" } }` |
+| No `phoneNumber`, phone on file (verified or not) | Code sent to the phone on file: `{ "setupData": { "maskedPhone": "+1***2671" } }` |
 | No `phoneNumber`, no phone on file | `PHONE_REQUIRED` error |
 | `phoneNumber` not E.164 | `INVALID_PHONE_FORMAT` error |
 | `phoneNumber` already on another account | `PHONE_EXISTS` error, unless `signup.allowDuplicatePhones` is `true` |
@@ -555,18 +553,7 @@ A `phoneNumber` that differs from an already verified phone replaces it and rese
 
 ### Complete the challenge
 
-**If auto-completed:**
-
-```json
-{
-  "session": "a21b654c-2746-4168-acee-c175083a65cd",
-  "type": "MFA_SETUP_REQUIRED",
-  "method": "sms",
-  "setupData": { "deviceId": 43 }
-}
-```
-
-**If code verification needed:**
+Submit the texted code:
 
 ```json
 {
@@ -577,7 +564,7 @@ A `phoneNumber` that differs from an already verified phone replaces it and rese
 }
 ```
 
-Both are sent to `POST /auth/respond-challenge`. Verifying the code marks the phone as verified on the account and enrols the SMS device, then tokens are issued (or the next challenge, if any).
+This is sent to `POST /auth/respond-challenge`. Verifying the code marks the phone as verified on the account and enrols the SMS device, then tokens are issued (or the next challenge, if any).
 
 ### Frontend example
 
@@ -619,13 +606,7 @@ private async startCodeSetup(method: 'sms' | 'email', setupData?: Record<string,
     ? await this.auth.getClient().setupMfaDevice(method, setupData)
     : await this.auth.getSetupData(this.challenge()!.session, method, setupData);
 
-  if (result.setupData['autoCompleted'] === true) {
-    // Phone already verified: show the success screen, then respond with { deviceId }
-    this.setupData.set({ autoCompleted: true, deviceId: result.setupData['deviceId'] as number });
-    return;
-  }
-
-  // Code sent. The OTP screen offers "Use a different number" (back here with ?collectPhone=1)
+  // A code is always sent, even if the phone is already verified. The OTP screen offers "Use a different number" (back here with ?collectPhone=1)
   this.router.navigate(['/auth/challenge/mfa-setup-required/verify'], {
     queryParams: { method, maskedDestination: result.setupData['maskedPhone'] ?? result.setupData['maskedEmail'] },
   });
@@ -644,7 +625,7 @@ await this.auth.respondToChallenge({
 ```
 
 :::note[Signup with phone verification]
-When `signup.verificationMethod` is `'phone'` or `'both'`, the phone is collected and verified by the `VERIFY_PHONE` challenge before MFA setup is reached, so `requiresPhoneCollection` is never set on `MFA_SETUP_REQUIRED` and SMS setup auto-completes. See [Basic Auth Flows > Other challenge types](/docs/guides/basic-auth#other-challenge-types-same-endpoint).
+When `signup.verificationMethod` is `'phone'` or `'both'`, the phone is collected and verified by the `VERIFY_PHONE` challenge before MFA setup is reached, so `requiresPhoneCollection` is never set on `MFA_SETUP_REQUIRED`. SMS setup still sends a code to the phone on file. See [Basic Auth Flows > Other challenge types](/docs/guides/basic-auth#other-challenge-types-same-endpoint).
 :::
 
 ## What's Next

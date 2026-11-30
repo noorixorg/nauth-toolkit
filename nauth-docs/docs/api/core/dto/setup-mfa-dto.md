@@ -92,14 +92,7 @@ import { SetupMFADTO, SetupMFAResponseDTO } from '@nauth-toolkit/core';
 
 **SMS Response:**
 ```typescript
-// If phone already verified (auto-completed):
-{
-  setupData: {
-    deviceId: number;
-    autoCompleted: true;
-  }
-}
-// If phone not verified (code sent):
+// A code is always sent:
 {
   setupData: {
     maskedPhone: string;      // Masked phone number (e.g., '***-***-7890')
@@ -109,14 +102,7 @@ import { SetupMFADTO, SetupMFAResponseDTO } from '@nauth-toolkit/core';
 
 **Email Response:**
 ```typescript
-// If email already verified (auto-completed):
-{
-  setupData: {
-    deviceId: number;
-    autoCompleted: true;
-  }
-}
-// If email not verified (code sent):
+// A code is always sent:
 {
   setupData: {
     maskedEmail: string;      // Masked email address (e.g., 'u***r@example.com')
@@ -181,21 +167,11 @@ import { SetupMFADTO, SetupMFAResponseDTO } from '@nauth-toolkit/core';
 }
 ```
 
-**Response (phone not verified):**
+**Response:**
 ```json
 {
   "setupData": {
     "maskedPhone": "***-***-7890"
-  }
-}
-```
-
-**Response (phone already verified):**
-```json
-{
-  "setupData": {
-    "deviceId": 123,
-    "autoCompleted": true
   }
 }
 ```
@@ -212,7 +188,7 @@ import { SetupMFADTO, SetupMFAResponseDTO } from '@nauth-toolkit/core';
 }
 ```
 
-**Response (email not verified):**
+**Response:**
 ```json
 {
   "setupData": {

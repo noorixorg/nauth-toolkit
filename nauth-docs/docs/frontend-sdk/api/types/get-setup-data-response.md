@@ -27,8 +27,8 @@ import { GetSetupDataResponse } from '@nauth-toolkit/client';
 | Method  | Structure                                                                                                 | Description                               |
 | ------- | --------------------------------------------------------------------------------------------------------- | ----------------------------------------- |
 | TOTP    | `{ secret: string, qrCode: string, manualEntryKey: string, issuer: string, accountName: string }`     | QR code and secret for authenticator apps |
-| SMS     | `{ maskedPhone: string }` or `{ deviceId: number, autoCompleted: true }`                                 | Masked phone number for verification      |
-| Email   | `{ maskedEmail: string }` or `{ deviceId: number, autoCompleted: true }`                                  | Masked email for verification             |
+| SMS     | `{ maskedPhone: string }`                                                                                  | Masked phone number for verification      |
+| Email   | `{ maskedEmail: string }`                                                                                  | Masked email for verification             |
 | Passkey | WebAuthn registration options                                                                             | WebAuthn credential creation options      |
 
 ## Examples
