@@ -8,8 +8,31 @@ import {
   Index,
   Generated,
   AfterLoad,
+  ValueTransformer,
 } from 'typeorm';
 import { BaseUser } from '@nauth-toolkit/core';
+import { rejoinHashList } from '@nauth-toolkit/core/internal';
+
+/**
+ * Reads a list of password hashes back whole.
+ *
+ * Argon2 hashes contain commas, and `simple-array` joins and splits on commas, so each hash
+ * came back from the database in three pieces: backup codes never matched and password history
+ * never recognised an earlier password. The pieces are put back together on read. The stored
+ * text is left exactly as it was, so no migration is needed and rows written by earlier
+ * versions read correctly too.
+ */
+const hashListTransformer: ValueTransformer = {
+  to: (value: string[] | null | undefined): string[] | null | undefined => value,
+  from: (value: string[] | null | undefined): string[] | null => {
+    if (value === null || value === undefined) {
+      return null;
+    }
+    // Installed next to an older core that does not export the helper, read the list as before
+    // rather than fail every user load. Core rebuilds the list itself where it verifies hashes.
+    return typeof rejoinHashList === 'function' ? rejoinHashList(value) : value;
+  },
+};
 
 /**
  * TypeORM PostgreSQL User Entity
@@ -57,7 +80,7 @@ export class User extends BaseUser {
   @Column({ type: 'timestamptz', nullable: true })
   declare passwordChangedAt: Date | null;
 
-  @Column({ type: 'simple-array', nullable: true })
+  @Column({ type: 'simple-array', nullable: true, transformer: hashListTransformer })
   declare passwordHistory: string[] | null;
 
   @Column({ type: 'boolean', default: false })
@@ -108,7 +131,7 @@ export class User extends BaseUser {
   @Column({ type: 'text', nullable: true })
   declare totpSecret?: string | null;
 
-  @Column({ type: 'simple-array', nullable: true })
+  @Column({ type: 'simple-array', nullable: true, transformer: hashListTransformer })
   declare backupCodes: string[] | null;
 
   @Column({ type: 'varchar', length: 20, nullable: true })

@@ -13,8 +13,10 @@ export class CsrfService {
   private readonly cookieName: string;
   private readonly headerName: string;
   private readonly cookieOptions: NAuthCookieOptions;
+  private readonly enabled: boolean;
 
   constructor(config: NAuthConfig) {
+    this.enabled = config.security?.csrf?.enabled !== false;
     this.cookieName = config.security?.csrf?.cookieName || 'nauth_csrf_token';
     this.headerName = config.security?.csrf?.headerName || 'x-csrf-token';
     this.cookieOptions = config.security?.csrf?.cookieOptions || {};
@@ -37,8 +39,23 @@ export class CsrfService {
     if (!headerToken || !cookieToken) {
       return false;
     }
+    const header = Buffer.from(headerToken);
+    const cookie = Buffer.from(cookieToken);
+    // timingSafeEqual throws on a length mismatch, which would turn a wrong token into a 500
+    if (header.length !== cookie.length) {
+      return false;
+    }
     // Constant-time comparison
-    return crypto.timingSafeEqual(Buffer.from(headerToken), Buffer.from(cookieToken));
+    return crypto.timingSafeEqual(header, cookie);
+  }
+
+  /**
+   * Whether CSRF protection is on.
+   *
+   * @returns `false` only when `security.csrf.enabled` is explicitly `false`
+   */
+  isEnabled(): boolean {
+    return this.enabled;
   }
 
   getCookieName(): string {

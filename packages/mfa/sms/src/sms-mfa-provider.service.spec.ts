@@ -63,7 +63,7 @@ describe('SMSMFAProviderService', () => {
     mockUserRepository = {
       findOne: jest.fn(),
       save: jest.fn(),
-      update: jest.fn(),
+      update: jest.fn().mockResolvedValue({ affected: 1 }),
     } as any;
 
     mockPhoneVerificationService = {
@@ -897,6 +897,7 @@ describe('SMSMFAProviderService', () => {
         .fn()
         .mockResolvedValue({ id: 1, sub: 'user-123', mfaEnabled, mfaMethods: previousMethods });
       userRepository.save = jest.fn().mockResolvedValue(undefined);
+      userRepository.update = jest.fn().mockResolvedValue({ affected: 1 });
       deviceRepository.find = jest.fn().mockResolvedValue(devices);
     }
 

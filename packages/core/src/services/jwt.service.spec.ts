@@ -231,6 +231,25 @@ describe('JwtService', () => {
       expect(decoded?.type).toBe('refresh');
     });
 
+    it('never issues the same refresh token twice, even within one second for one session', async () => {
+      // `iat` has one-second resolution. Without a unique id, a token exchanged in the second it
+      // was issued came back as the identical string, which then counted as already used.
+      const data = {
+        userId: 'user-123',
+        email: 'test@example.com',
+        sessionId: 'session-456',
+        tokenFamily: 'family-123',
+      };
+      const tokens = await Promise.all(Array.from({ length: 25 }, () => service.generateRefreshToken(data)));
+
+      expect(new Set(tokens).size).toBe(tokens.length);
+      const ids = tokens.map((token) => service.decodeToken(token)?.jti);
+      expect(ids.every((id) => typeof id === 'string' && id.length >= 16)).toBe(true);
+      expect(new Set(ids).size).toBe(tokens.length);
+      // Still an ordinary, valid refresh token
+      expect((await service.validateRefreshToken(tokens[0])).valid).toBe(true);
+    });
+
     it('should throw error when refresh token secret not configured', async () => {
       const configWithoutSecret: JwtConfig = {
         ...defaultConfig,

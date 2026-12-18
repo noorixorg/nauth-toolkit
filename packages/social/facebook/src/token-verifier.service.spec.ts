@@ -112,6 +112,80 @@ describe('TokenVerifierService (Facebook)', () => {
     });
   });
 
+  describe('verifyFacebookToken - a token cannot add its own query parameters', () => {
+    const okResponses = (profileId = 'facebook-user-id', debugUserId?: string): void => {
+      (global.fetch as jest.Mock)
+        .mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({ data: { is_valid: true, app_id: 'app-id', user_id: debugUserId } }),
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({ id: profileId, email: 'user@example.com' }),
+        });
+    };
+    /** Query parameters the Graph API would see, keeping repeats. */
+    const paramsOf = (callIndex: number): URLSearchParams =>
+      new URL((global.fetch as jest.Mock).mock.calls[callIndex][0] as string).searchParams;
+
+    it('sends a normal token unchanged', async () => {
+      okResponses();
+
+      await service.verifyFacebookToken('EAAB-token_123', 'app-id', 'app-secret');
+
+      expect(paramsOf(0).getAll('input_token')).toEqual(['EAAB-token_123']);
+      expect(paramsOf(0).getAll('access_token')).toEqual(['app-id|app-secret']);
+      expect(paramsOf(1).getAll('access_token')).toEqual(['EAAB-token_123']);
+      expect(paramsOf(1).get('fields')).toBe('id,email,first_name,last_name,picture');
+    });
+
+    it('keeps a smuggled input_token as part of the value instead of a second parameter', async () => {
+      // The Graph API uses the LAST of a repeated parameter. Sent raw, this value made the app
+      // check inspect TOKEN_A while the profile was read with TOKEN_B (another person's token
+      // issued to another app), so their email was accepted as proven.
+      const smuggled = 'TOKEN_B&input_token=TOKEN_A';
+      okResponses();
+
+      await service.verifyFacebookToken(smuggled, 'app-id', 'app-secret');
+
+      // One input_token, one access_token per request, each the whole submitted string
+      expect(paramsOf(0).getAll('input_token')).toEqual([smuggled]);
+      expect(paramsOf(0).getAll('access_token')).toEqual(['app-id|app-secret']);
+      expect(paramsOf(1).getAll('access_token')).toEqual([smuggled]);
+      expect(paramsOf(1).has('input_token')).toBe(false);
+      // And nothing unencoded on the wire
+      for (const [url] of (global.fetch as jest.Mock).mock.calls) {
+        expect(url).not.toContain('&input_token=TOKEN_A');
+      }
+    });
+
+    it('keeps a smuggled access_token as part of the value instead of a second parameter', async () => {
+      const smuggled = 'TOKEN_A&access_token=TOKEN_B';
+      okResponses();
+
+      await service.verifyFacebookToken(smuggled, 'app-id', 'app-secret');
+
+      expect(paramsOf(0).getAll('access_token')).toEqual(['app-id|app-secret']);
+      expect(paramsOf(1).getAll('access_token')).toEqual([smuggled]);
+    });
+
+    it('rejects a profile that belongs to a different user than the inspected token', async () => {
+      okResponses('victim-user-id', 'attacker-user-id');
+
+      await expect(service.verifyFacebookToken('access-token', 'app-id', 'app-secret')).rejects.toMatchObject({
+        code: AuthErrorCode.SOCIAL_TOKEN_INVALID,
+      });
+    });
+
+    it('accepts a profile that matches the inspected token', async () => {
+      okResponses('facebook-user-id', 'facebook-user-id');
+
+      await expect(service.verifyFacebookToken('access-token', 'app-id', 'app-secret')).resolves.toMatchObject({
+        id: 'facebook-user-id',
+      });
+    });
+  });
+
   describe('verifyFacebookIdToken', () => {
     it('should verify valid Facebook ID token (Limited Login)', async () => {
       const mockJose = {

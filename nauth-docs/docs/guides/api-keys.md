@@ -18,7 +18,7 @@ By the end of this guide you will have user and admin key-management endpoints p
 ## How it works
 
 - A key is presented in a configurable header (default `X-API-Key`).
-- **Single mechanism per request:** when the header is present it is the *only* credential considered. A valid key authenticates as the owning user; on a protected route an invalid, expired, revoked, or IP-blocked key is **denied (401/403)** with no fallback to cookies/bearer.
+- **Single mechanism per request:** when the header is present it is the *only* credential considered. A valid key authenticates as the owning user; on a protected route an invalid, expired, revoked, or IP-blocked key is **denied (401/403)** with no fallback to cookies/bearer. A key is also refused while its owner is inactive or locked, so [disabling a user](/docs/api/core/services/admin-auth-service#disableuser) cuts off their keys.
 - **Optional identification on public routes:** on a `@Public()` route a valid key still identifies the caller (just like a valid JWT would), so `@CurrentUser()` is populated — but a missing or invalid key is tolerated and the request proceeds unauthenticated. Public routes are never made to fail by a stray key.
 - Only a SHA-256 hash of the key is stored. The plaintext is returned **once** at creation.
 - **Opt-in route access (least privilege):** keys only work on routes explicitly marked with `@AllowApiKey()` (or globally via `apiKeys.globalAllowlist`). `@DenyApiKey()` always wins.

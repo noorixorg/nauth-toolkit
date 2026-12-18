@@ -453,6 +453,10 @@ fastify.post(
 
 **Response:** [`TokenResponse`](/docs/api/core/dto/auth-response-dto) - New access and refresh tokens
 
+:::warning[Read the cookie only where tokens go back as cookies]
+The refresh cookie is httpOnly so that page script can never read the token. A refresh route that returns tokens in the response body, such as a JSON route for native clients in `hybrid` mode, must take the token from the body only. If it also read the cookie, any script on the page could call it and receive tokens it can keep. The shipped refresh route applies this rule itself.
+:::
+
 See [Token Delivery](/docs/concepts/token-management) for token rotation details.
 
 ### Logout

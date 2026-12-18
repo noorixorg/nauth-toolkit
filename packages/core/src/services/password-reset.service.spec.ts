@@ -1,4 +1,4 @@
-import { Repository, IsNull } from 'typeorm';
+import { Repository, IsNull, LessThan } from 'typeorm';
 import { PasswordResetService } from './password-reset.service';
 import { BaseVerificationToken } from '../entities';
 import { EmailProvider, SMSProvider } from '../interfaces/provider.interface';
@@ -61,7 +61,11 @@ describe('PasswordResetService', () => {
     mockVerificationTokenRepo = {
       create: jest.fn(),
       save: jest.fn(),
-      update: jest.fn(),
+      // Consuming a code is a conditional update; one row affected means it was still unused
+      update: jest.fn().mockResolvedValue({ affected: 1 }),
+      // Counting an attempt is a conditional increment; one row affected means an attempt was left
+      increment: jest.fn().mockResolvedValue({ affected: 1 }),
+      decrement: jest.fn().mockResolvedValue({ affected: 1 }),
       findOne: jest.fn(),
     } as any;
 
@@ -295,24 +299,101 @@ describe('PasswordResetService', () => {
       });
     });
 
-    it('should increment attempts and throw PASSWORD_RESET_CODE_INVALID on wrong code', async () => {
-      const tokenEntity = {
-        id: 1,
-        userId: mockUser.id,
-        type: 'password_reset',
-        usedAt: null,
-        code: '999999',
-        attempts: 1,
-        expiresAt: new Date(Date.now() + 60_000),
-      } as any;
-      mockVerificationTokenRepo.findOne.mockResolvedValue(tokenEntity);
+    const activeToken = (overrides: Record<string, unknown> = {}): any => ({
+      id: 1,
+      userId: mockUser.id,
+      type: 'password_reset',
+      usedAt: null,
+      code: '123456',
+      attempts: 0,
+      expiresAt: new Date(Date.now() + 60_000),
+      ...overrides,
+    });
 
-      await expect(service.consumeValidCode(mockUser, '123456')).rejects.toBeInstanceOf(NAuthException);
-      expect(mockVerificationTokenRepo.update).toHaveBeenCalledWith({ id: 1 }, { attempts: 2 });
+    it('should count a wrong code with a conditional increment and throw PASSWORD_RESET_CODE_INVALID', async () => {
+      mockVerificationTokenRepo.findOne.mockResolvedValue(activeToken({ code: '999999', attempts: 1 }));
+
+      await expect(service.consumeValidCode(mockUser, '123456')).rejects.toMatchObject({
+        code: AuthErrorCode.PASSWORD_RESET_CODE_INVALID,
+      });
+
+      // attempts = attempts + 1 in the database, only while unused and below the limit.
+      // Writing `attempts + 1` from a value read earlier lost updates under concurrency.
+      const [criteria, column, amount] = (mockVerificationTokenRepo.increment as jest.Mock).mock.calls[0];
+      expect(criteria.id).toBe(1);
+      expect(criteria.attempts).toEqual(LessThan(3));
+      expect(criteria.usedAt).toEqual(IsNull());
+      expect(column).toBe('attempts');
+      expect(amount).toBe(1);
+      // The attempt stays counted, and the code is not consumed
+      expect(mockVerificationTokenRepo.decrement).not.toHaveBeenCalled();
+      expect(mockVerificationTokenRepo.update).not.toHaveBeenCalled();
+    });
+
+    it('should refuse even the correct code when no attempt is left', async () => {
+      mockVerificationTokenRepo.findOne.mockResolvedValue(activeToken({ attempts: 3 }));
+      // The conditional increment matches no row: three guesses are already counted or in flight
+      (mockVerificationTokenRepo.increment as jest.Mock).mockResolvedValue({ affected: 0 });
+
+      await expect(service.consumeValidCode(mockUser, '123456')).rejects.toMatchObject({
+        code: AuthErrorCode.PASSWORD_RESET_MAX_ATTEMPTS,
+      });
+      expect(mockVerificationTokenRepo.update).not.toHaveBeenCalled();
     });
 
     it('should mark token used when code matches', async () => {
-      const tokenEntity = {
+      mockVerificationTokenRepo.findOne.mockResolvedValue(activeToken());
+
+      await service.consumeValidCode(mockUser, '123456');
+
+      expect(mockVerificationTokenRepo.update).toHaveBeenCalledWith(
+        { id: 1, usedAt: IsNull() },
+        { usedAt: expect.any(Date) },
+      );
+    });
+
+    it('should throw when another request consumed the code first', async () => {
+      mockVerificationTokenRepo.findOne.mockResolvedValue(activeToken());
+      (mockVerificationTokenRepo.update as jest.Mock).mockResolvedValue({ affected: 0 });
+
+      await expect(service.consumeValidCode(mockUser, '123456')).rejects.toMatchObject({
+        code: AuthErrorCode.PASSWORD_RESET_CODE_INVALID,
+      });
+    });
+  });
+
+  describe('hasConsumedCode()', () => {
+    it('reads the used code under a shared lock, so it waits for a deletion in progress', async () => {
+      mockVerificationTokenRepo.findOne.mockResolvedValue({ id: 5 } as any);
+
+      expect(await service.hasConsumedCode(mockUser)).toBe(true);
+      expect(mockVerificationTokenRepo.findOne).toHaveBeenCalledWith({
+        where: { userId: mockUser.id, type: 'password_reset', usedAt: (expect as any).anything() },
+        select: { id: true },
+        loadEagerRelations: false,
+        lock: { mode: 'pessimistic_read' },
+      });
+    });
+
+    it('is false once the account has no used code left, as after an account claim', async () => {
+      mockVerificationTokenRepo.findOne.mockResolvedValue(null);
+
+      expect(await service.hasConsumedCode(mockUser)).toBe(false);
+    });
+
+    it('looks in the repository of the transaction it is given', async () => {
+      const inTransaction = { findOne: jest.fn().mockResolvedValue({ id: 5 }) };
+
+      await service.hasConsumedCode(mockUser, 'password_reset', (() => inTransaction) as any);
+
+      expect(inTransaction.findOne).toHaveBeenCalledTimes(1);
+      expect(mockVerificationTokenRepo.findOne).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('verifyValidCode()', () => {
+    it('should not use up an attempt or consume the code when the code is correct', async () => {
+      mockVerificationTokenRepo.findOne.mockResolvedValue({
         id: 1,
         userId: mockUser.id,
         type: 'password_reset',
@@ -320,15 +401,14 @@ describe('PasswordResetService', () => {
         code: '123456',
         attempts: 0,
         expiresAt: new Date(Date.now() + 60_000),
-      } as any;
-      mockVerificationTokenRepo.findOne.mockResolvedValue(tokenEntity);
-      mockVerificationTokenRepo.save.mockResolvedValue(tokenEntity);
+      } as any);
 
-      await service.consumeValidCode(mockUser, '123456');
+      await service.verifyValidCode(mockUser, '123456');
 
-      expect(mockVerificationTokenRepo.save).toHaveBeenCalledWith(
-        expect.objectContaining({ usedAt: expect.any(Date) }),
-      );
+      // Counted first, then handed back
+      expect(mockVerificationTokenRepo.increment).toHaveBeenCalledTimes(1);
+      expect(mockVerificationTokenRepo.decrement).toHaveBeenCalledWith({ id: 1, usedAt: IsNull() }, 'attempts', 1);
+      expect(mockVerificationTokenRepo.update).not.toHaveBeenCalled();
     });
   });
 });

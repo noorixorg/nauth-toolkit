@@ -23,6 +23,8 @@ import { ISocialAuthProviderService } from '../interfaces/social-auth-provider.i
 import { NAuthException } from '../exceptions/nauth.exception';
 import { AuthErrorCode } from '../enums/error-codes.enum';
 import { ensureValidatedDto } from '../utils/dto-validator';
+import { claimUnverifiedAccount } from './unverified-account-claim';
+import { writeAsLiveCaller } from './caller-liveness';
 
 /**
  * Request-scoped context key holding the id of a user created during THIS social request.
@@ -83,6 +85,13 @@ function normalizeEmail(email: string): string {
  */
 export abstract class BaseSocialAuthProviderService implements ISocialAuthProviderService {
   abstract readonly providerName: string;
+
+  /**
+   * Users that the current sign-in reached through a link that already existed. Such a sign-in
+   * may only refresh the link it found: if the link has gone by the time it is written, the
+   * account changed hands and the sign-in must not put the link back.
+   */
+  private readonly reachedThroughLink = new WeakSet<object>();
 
   constructor(
     protected readonly config: NAuthConfig,
@@ -222,7 +231,9 @@ export abstract class BaseSocialAuthProviderService implements ISocialAuthProvid
       await this.createOrUpdateSocialAccount(user, profile);
 
       // Generate JWT tokens and session
-      return await this.createAuthResponse(user, 'web');
+      const response = await this.createAuthResponse(user, 'web');
+      await this.assertStillLinked(user, profile, response);
+      return response;
     } catch (error) {
       if (error instanceof NAuthException) {
         throw error;
@@ -303,13 +314,19 @@ export abstract class BaseSocialAuthProviderService implements ISocialAuthProvid
       await this.createOrUpdateSocialAccount(user, profile);
 
       // Generate JWT tokens and session
-      return await this.createAuthResponse(user, 'mobile');
+      const response = await this.createAuthResponse(user, 'mobile');
+      await this.assertStillLinked(user, profile, response);
+      return response;
     } catch (error) {
-      // Re-throw errors the caller can act on as-is: PRESIGNUP_FAILED (from preSignup hook) and
-      // EMAIL_EXISTS (the user should sign in and link the provider instead).
+      // Re-throw errors the caller can act on as-is: PRESIGNUP_FAILED (from preSignup hook),
+      // EMAIL_EXISTS (the user should sign in and link the provider instead), and the limits on
+      // sending the verification email an unverified address now needs (wait, then retry).
       if (
         error instanceof NAuthException &&
-        (error.code === AuthErrorCode.PRESIGNUP_FAILED || error.code === AuthErrorCode.EMAIL_EXISTS)
+        (error.code === AuthErrorCode.PRESIGNUP_FAILED ||
+          error.code === AuthErrorCode.EMAIL_EXISTS ||
+          error.code === AuthErrorCode.RATE_LIMIT_EMAIL ||
+          error.code === AuthErrorCode.RATE_LIMIT_RESEND)
       ) {
         throw error;
       }
@@ -354,13 +371,18 @@ export abstract class BaseSocialAuthProviderService implements ISocialAuthProvid
         );
       }
 
-      // Create social account
-      await this.socialAuthService.createOrUpdateSocialAccount(
-        user.id as number,
-        this.providerName,
-        profile.id,
-        profile.email,
-        profile.raw,
+      // Create social account. It only takes effect if the caller is still signed in when it is
+      // written: a linked login is a permanent way into the account, so a request that was
+      // already running when the account's sessions were revoked must not leave one behind.
+      await writeAsLiveCaller(this.userRepository, (scope) =>
+        this.socialAuthService.createOrUpdateSocialAccount(
+          user.id as number,
+          this.providerName,
+          profile.id,
+          profile.email,
+          profile.raw,
+          scope,
+        ),
       );
 
       // ============================================================================
@@ -482,6 +504,151 @@ export abstract class BaseSocialAuthProviderService implements ISocialAuthProvid
   }
 
   /**
+   * Link a provider-verified email to an account that never verified it, removing every
+   * credential set up before the proof. See {@link claimUnverifiedAccount}.
+   *
+   * @param existingUser - Account with the matching, unverified email
+   * @returns The account as it is after the claim
+   * @throws {NAuthException} EMAIL_EXISTS when the account changed while it was being claimed
+   */
+  private async claimExistingAccount(existingUser: IUser): Promise<IUser> {
+    const removed = await claimUnverifiedAccount(this.userRepository, existingUser);
+    const user = (await this.userRepository.findOne({ where: { id: existingUser.id } })) as IUser | null;
+
+    if (!removed) {
+      // Another login by the same owner claimed it first, or its email was changed away.
+      if (user?.isEmailVerified && user.email === existingUser.email) {
+        return user;
+      }
+      throw new NAuthException(AuthErrorCode.EMAIL_EXISTS, 'This account just changed. Please sign in again.');
+    }
+    if (!user) {
+      throw new NAuthException(AuthErrorCode.NOT_FOUND, 'User not found');
+    }
+
+    this.logger?.warn?.(
+      `[SocialAuth] ${this.providerName} login verified the email of an unverified account (sub: ${user.sub}). ` +
+        'Credentials set up before verification were removed.',
+    );
+
+    try {
+      await this.auditService?.recordEvent({
+        userId: user.id,
+        eventType: AuthAuditEventType.EMAIL_VERIFIED,
+        eventStatus: 'SUCCESS',
+        authMethod: this.providerName,
+        reason: 'unverified_account_claimed',
+        description: 'Email verified by social login; credentials set up before verification were removed',
+        metadata: { verificationMethod: 'social', provider: this.providerName, removed },
+      });
+    } catch (auditError) {
+      // Non-blocking: Log but continue
+      const errorMessage = auditError instanceof Error ? auditError.message : 'Unknown error';
+      this.logger?.error?.(`Failed to record EMAIL_VERIFIED audit event (social): ${errorMessage}`, {
+        error: auditError,
+        userId: user.id,
+      });
+    }
+
+    // Host apps mirror these fields through this hook, so they must learn the old phone is gone.
+    const changedFields: Array<{ fieldName: string; oldValue: unknown; newValue: unknown }> = [
+      { fieldName: 'isEmailVerified', oldValue: false, newValue: true },
+    ];
+    if (existingUser.phone) {
+      changedFields.push({ fieldName: 'phone', oldValue: existingUser.phone, newValue: null });
+    }
+    if (existingUser.isPhoneVerified) {
+      changedFields.push({ fieldName: 'isPhoneVerified', oldValue: true, newValue: false });
+    }
+    if (existingUser.mfaEnabled) {
+      changedFields.push({ fieldName: 'mfaEnabled', oldValue: true, newValue: false });
+    }
+    const clientInfo = this.clientInfoService.get();
+    await this.hookRegistry?.executeUserProfileUpdated({
+      user,
+      changedFields,
+      updateSource: 'email_verification',
+      clientInfo: {
+        ipAddress: clientInfo.ipAddress,
+        userAgent: clientInfo.userAgent,
+        ipCountry: clientInfo.ipCountry,
+        ipCity: clientInfo.ipCity,
+      },
+    });
+
+    return user;
+  }
+
+  /**
+   * Mark a returning user's email verified when their provider now vouches for it.
+   *
+   * An account created from a login the provider did not vouch for starts unverified and has to
+   * enter an emailed code. If the same linked identity later comes back with the provider
+   * vouching for that same address (the operator pinned the tenant, or the user verified the
+   * address with the provider), the proof is as good as a code. Nothing else on the account is
+   * touched: the identity is already one of its own sign-in methods.
+   *
+   * @param user - Account the social identity is linked to
+   * @param profile - Profile returned by the provider
+   * @returns The account, with `isEmailVerified` updated when it was just verified
+   */
+  private async markEmailVerifiedByProvider(user: IUser, profile: OAuthUserProfile): Promise<IUser> {
+    if (
+      !user ||
+      user.isEmailVerified ||
+      profile.verified !== true ||
+      !profile.email ||
+      !user.email ||
+      normalizeEmail(profile.email) !== normalizeEmail(user.email)
+    ) {
+      return user;
+    }
+
+    // Conditional on the address not having changed since the account was read
+    const updated = await this.userRepository.update(
+      { id: user.id as number, email: user.email, isEmailVerified: false },
+      { isEmailVerified: true },
+    );
+    if (!updated.affected) {
+      return user;
+    }
+    user.isEmailVerified = true;
+
+    try {
+      await this.auditService?.recordEvent({
+        userId: user.id,
+        eventType: AuthAuditEventType.EMAIL_VERIFIED,
+        eventStatus: 'SUCCESS',
+        authMethod: this.providerName,
+        description: 'Email verified by the social provider on a returning login',
+        metadata: { verificationMethod: 'social', provider: this.providerName },
+      });
+    } catch (auditError) {
+      // Non-blocking: Log but continue
+      const errorMessage = auditError instanceof Error ? auditError.message : 'Unknown error';
+      this.logger?.error?.(`Failed to record EMAIL_VERIFIED audit event (social): ${errorMessage}`, {
+        error: auditError,
+        userId: user.id,
+      });
+    }
+
+    const clientInfo = this.clientInfoService.get();
+    await this.hookRegistry?.executeUserProfileUpdated({
+      user,
+      changedFields: [{ fieldName: 'isEmailVerified', oldValue: false, newValue: true }],
+      updateSource: 'email_verification',
+      clientInfo: {
+        ipAddress: clientInfo.ipAddress,
+        userAgent: clientInfo.userAgent,
+        ipCountry: clientInfo.ipCountry,
+        ipCity: clientInfo.ipCity,
+      },
+    });
+
+    return user;
+  }
+
+  /**
    * Find existing user or create new one
    *
    * Emails are matched case-insensitively and stored lowercased.
@@ -497,33 +664,23 @@ export abstract class BaseSocialAuthProviderService implements ISocialAuthProvid
     const socialAccount = await this.socialAuthService.findSocialAccountByProvider(this.providerName, profile.id);
 
     if (socialAccount) {
-      return (socialAccount as unknown as { user?: IUser }).user as IUser;
+      const linkedUser = (socialAccount as unknown as { user?: IUser }).user as IUser;
+      const user = await this.markEmailVerifiedByProvider(linkedUser, profile);
+      this.reachedThroughLink.add(user);
+      return user;
     }
 
     const existingUser = profile.email ? await this.findUserByProviderEmail(profile.email) : null;
 
-    // If auto-link is enabled, link to the account with this email
-    if (providerConfig.autoLink === true && existingUser) {
-      // ============================================================================
-      // SECURITY: Safe auto-linking rules
-      // ============================================================================
-      // We allow auto-linking when:
-      // - The existing local account email is already verified, OR
-      // - The provider asserts the email is verified (`profile.verified === true`)
-      //
-      // WHY: This enables "password-first account -> later social login (same email)" without requiring
-      // the local account to be verified first, while still requiring proof of email ownership.
-      const providerVerified = profile.verified === true;
-
-      if (!existingUser.isEmailVerified && providerVerified) {
-        // Provider verified the email; promote local email verification.
-        await this.userRepository.update({ id: existingUser.id }, { isEmailVerified: true });
-        existingUser.isEmailVerified = true;
-      }
-
-      if (existingUser.isEmailVerified || providerVerified) {
-        return existingUser;
-      }
+    // ============================================================================
+    // SECURITY: Safe auto-linking rules
+    // ============================================================================
+    // - The provider must have verified the email. A verified local email is not enough: it proves
+    //   the account owner holds the address, not that this social login does.
+    // - If the local email was never verified, whoever set the account up has not shown they own
+    //   it, so their credentials are removed before the account is handed over.
+    if (providerConfig.autoLink === true && existingUser && profile.verified === true) {
+      return existingUser.isEmailVerified ? existingUser : await this.claimExistingAccount(existingUser);
     }
 
     // Create new user if allowSignup is enabled
@@ -653,8 +810,11 @@ export abstract class BaseSocialAuthProviderService implements ISocialAuthProvid
     // After-Signup Hook: Execute post-creation actions (non-blocking)
     // ============================================================================
     if (this.hookRegistry) {
+      // Only an address the provider did not vouch for still has to be verified, and only
+      // when the app requires verified emails
+      const verificationMethod = this.config.signup?.verificationMethod ?? 'email';
       await this.hookRegistry.executePostSignup(savedUser, {
-        requiresVerification: false, // Social signups are typically pre-verified
+        requiresVerification: !isEmailVerified && (verificationMethod === 'email' || verificationMethod === 'both'),
         signupType: 'social',
         provider: socialProvider,
         socialMetadata: profile?.raw || null,
@@ -673,6 +833,25 @@ export abstract class BaseSocialAuthProviderService implements ISocialAuthProvid
    * @protected
    */
   protected async createOrUpdateSocialAccount(user: IUser, profile: OAuthUserProfile): Promise<void> {
+    if (this.reachedThroughLink.has(user)) {
+      // A returning user: refresh the link the sign-in found, and never create one. If it has
+      // gone, the account was claimed or the provider unlinked while this sign-in was running.
+      const stillLinked = await this.socialAuthService.touchSocialAccount(
+        user.id as number,
+        this.providerName,
+        profile.id,
+        profile.email,
+        profile.raw,
+      );
+      if (!stillLinked) {
+        this.logger?.warn?.(
+          `[SocialAuth] ${this.providerName} sign-in stopped: its link was removed while it was running (sub: ${user.sub})`,
+        );
+        throw new NAuthException(AuthErrorCode.EMAIL_EXISTS, 'This account just changed. Please sign in again.');
+      }
+      return;
+    }
+
     await this.socialAuthService.createOrUpdateSocialAccount(
       user.id as number,
       this.providerName,
@@ -680,6 +859,41 @@ export abstract class BaseSocialAuthProviderService implements ISocialAuthProvid
       profile.email,
       profile.raw,
     );
+  }
+
+  /**
+   * Confirm the link a sign-in came in through still exists, and withdraw what the sign-in
+   * issued if it does not.
+   *
+   * A sign-in reads the link, then creates a session. If the account is claimed by the owner of
+   * its email in between, the claim removes the link and revokes the sessions it can see, but
+   * not the one this sign-in creates afterwards. The link is read again after the session
+   * exists, behind a lock that waits for a claim in progress, so either the claim sees and
+   * revokes the session or this check sees the claim.
+   *
+   * @param user - User the sign-in resolved to
+   * @param profile - Profile the provider returned
+   * @param issued - What the sign-in produced: tokens, or a challenge session
+   * @throws {NAuthException} EMAIL_EXISTS when the link no longer exists
+   */
+  private async assertStillLinked(
+    user: IUser,
+    profile: OAuthUserProfile,
+    issued: { accessToken?: string; session?: string },
+  ): Promise<void> {
+    // A link this sign-in created itself cannot predate a claim.
+    if (!this.reachedThroughLink.has(user)) {
+      return;
+    }
+    if (await this.socialAuthService.isStillLinked(user.id as number, this.providerName, profile.id)) {
+      return;
+    }
+
+    this.logger?.warn?.(
+      `[SocialAuth] ${this.providerName} sign-in withdrawn: the account changed while it was running (sub: ${user.sub})`,
+    );
+    await this.authService.withdrawIssuedCredentials(issued, 'Account changed during sign-in');
+    throw new NAuthException(AuthErrorCode.EMAIL_EXISTS, 'This account just changed. Please sign in again.');
   }
 
   /**
@@ -745,7 +959,13 @@ export abstract class BaseSocialAuthProviderService implements ISocialAuthProvid
         user.lockReason = null;
         user.lockedAt = null;
         user.lockedUntil = null;
-        await this.userRepository.save(user as unknown as BaseUser);
+        // Write only the lock columns, so nothing else on the row is overwritten with stale values
+        await this.userRepository.update(user.id as number, {
+          isLocked: false,
+          lockReason: null,
+          lockedAt: null,
+          lockedUntil: null,
+        });
       }
     }
 

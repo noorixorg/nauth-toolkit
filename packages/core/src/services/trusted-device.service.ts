@@ -3,6 +3,7 @@ import { NAuthConfig } from '../interfaces/config.interface';
 import { NAuthLogger } from '../utils/nauth-logger';
 import { createHash } from 'crypto';
 import { BaseTrustedDevice } from '../entities/trusted-device.entity';
+import { RepositoryScope, unscoped } from './caller-liveness';
 
 /**
  * Trusted Device Service
@@ -37,6 +38,25 @@ import { BaseTrustedDevice } from '../entities/trusted-device.entity';
  * );
  * ```
  */
+/**
+ * The account timestamps that device trust is checked against.
+ *
+ * Pass the user when checking a device so that trust granted before these moments is ignored.
+ */
+export interface TrustedDeviceAccountState {
+  /** When the account's password was last set */
+  passwordChangedAt?: Date | string | null;
+  /** When MFA was (last) enabled on the account */
+  mfaEnforcedAt?: Date | string | null;
+}
+
+/**
+ * Allowance for clock difference between the application and the database, in milliseconds.
+ * A device is trusted in the same request that completes MFA enrolment, and the two timestamps
+ * come from different clocks.
+ */
+const CLOCK_TOLERANCE_MS = 2000;
+
 export class TrustedDeviceService {
   constructor(
     private readonly config: NAuthConfig,
@@ -57,6 +77,7 @@ export class TrustedDeviceService {
    * @param userAgent - User agent string
    * @param platform - Platform from user agent
    * @param browser - Browser from user agent
+   * @param scope - Repository scope, when the write is part of a caller's transaction
    * @returns Device token (UUID) to be stored by client
    *
    * @throws {Error} If rememberDevice is not enabled or repository not available
@@ -69,6 +90,7 @@ export class TrustedDeviceService {
     userAgent?: string | null,
     platform?: string | null,
     browser?: string | null,
+    scope: RepositoryScope = unscoped,
   ): Promise<string> {
     if (!this.config.mfa?.rememberDevices || this.config.mfa.rememberDevices === 'never') {
       throw new Error('rememberDevices is not enabled in configuration');
@@ -78,6 +100,7 @@ export class TrustedDeviceService {
       this.logger?.warn?.('TrustedDeviceRepository not available - trusted device feature disabled');
       throw new Error('TrustedDeviceRepository not available');
     }
+    const trustedDevices = scope(this.trustedDeviceRepository);
 
     // Generate secure device token (UUID v4)
     const crypto = await import('crypto');
@@ -93,7 +116,7 @@ export class TrustedDeviceService {
     trustedUntil.setDate(trustedUntil.getDate() + rememberDeviceDays);
 
     // Check if device already trusted (by hash)
-    const existing = await this.trustedDeviceRepository.findOne({
+    const existing = await trustedDevices.findOne({
       where: {
         userId,
         deviceTokenHash,
@@ -102,7 +125,7 @@ export class TrustedDeviceService {
 
     if (existing) {
       // Update existing record
-      await this.trustedDeviceRepository.update(
+      await trustedDevices.update(
         { userId, deviceTokenHash },
         {
           trustedUntil,
@@ -120,7 +143,7 @@ export class TrustedDeviceService {
     }
 
     // Create new trusted device record
-    const trustedDevice = this.trustedDeviceRepository.create({
+    const trustedDevice = trustedDevices.create({
       userId,
       deviceTokenHash,
       deviceId: null, // Not used, kept for backward compatibility
@@ -134,7 +157,7 @@ export class TrustedDeviceService {
       lastUsedAt: new Date(),
     });
 
-    await this.trustedDeviceRepository.save(trustedDevice);
+    await trustedDevices.save(trustedDevice);
     this.logger?.debug?.(`Created trusted device for user ${userId}, expires ${trustedUntil.toISOString()}`);
 
     return deviceToken;
@@ -152,9 +175,15 @@ export class TrustedDeviceService {
    *
    * @param deviceToken - Device token from client (plain UUID)
    * @param userId - Internal user ID
+   * @param account - The account's credential timestamps. When given, a device trusted before
+   *   the current password was set or before MFA was enrolled is not trusted, and is removed.
    * @returns True if device is trusted and not expired
    */
-  async isDeviceTrusted(deviceToken: string | null | undefined, userId: number): Promise<boolean> {
+  async isDeviceTrusted(
+    deviceToken: string | null | undefined,
+    userId: number,
+    account?: TrustedDeviceAccountState,
+  ): Promise<boolean> {
     if (!deviceToken || !this.trustedDeviceRepository) {
       return false;
     }
@@ -193,6 +222,21 @@ export class TrustedDeviceService {
     }
 
     // Update lastUsedAt with throttling to reduce write load
+    // ============================================================================
+    // SECURITY: trust must be newer than the credentials it stands in for
+    // ============================================================================
+    // A trusted device skips the second factor. That is only sound if the device was trusted
+    // while the account already had its current password and current MFA enrolment:
+    // - trusted before MFA was enrolled: no second factor was ever shown on it, so anyone who
+    //   logged in with the password back then would skip the MFA the owner later set up;
+    // - trusted before the password was changed or reset: the reset says the old password may
+    //   be known to someone else, and their remembered device must not outlive it.
+    if (account && this.predatesCredentials(trustedDevice.createdAt, account)) {
+      await this.trustedDeviceRepository.delete({ userId, deviceTokenHash });
+      this.logger?.debug?.(`Trusted device for user ${userId} predates the account's credentials; removed`);
+      return false;
+    }
+
     const lastUsedAt = trustedDevice.lastUsedAt;
     const now = new Date();
     const fifteenMinutesMs = 15 * 60 * 1000;
@@ -216,6 +260,7 @@ export class TrustedDeviceService {
   async validateDeviceToken(
     deviceToken: string | null | undefined,
     userId: number,
+    account?: TrustedDeviceAccountState,
   ): Promise<{ isValid: boolean; isSuspicious: boolean }> {
     // No token provided - not suspicious (user just doesn't have trusted device)
     if (!deviceToken) {
@@ -223,7 +268,7 @@ export class TrustedDeviceService {
     }
 
     // Check if trusted
-    const isTrusted = await this.isDeviceTrusted(deviceToken, userId);
+    const isTrusted = await this.isDeviceTrusted(deviceToken, userId, account);
 
     // If token was provided but not trusted, it's suspicious (tampered/fake)
     const isSuspicious = !isTrusted && deviceToken !== null && deviceToken !== undefined;
@@ -352,6 +397,27 @@ export class TrustedDeviceService {
     const deletedCount = typeof result.affected === 'number' ? result.affected : 0;
     this.logger?.debug?.(`Revoked ${deletedCount} trusted device(s) for user ${userId}`);
     return { revokedCount: deletedCount, devices: deviceInfo };
+  }
+
+  /**
+   * Whether a device was trusted before the account's current password or MFA enrolment existed.
+   *
+   * @param trustedAt - When the device was trusted
+   * @param account - Account credential timestamps
+   * @returns True when the trust is older than either
+   */
+  private predatesCredentials(trustedAt: Date | string, account: TrustedDeviceAccountState): boolean {
+    const trusted = new Date(trustedAt).getTime();
+    if (Number.isNaN(trusted)) {
+      return false;
+    }
+    return [account.passwordChangedAt, account.mfaEnforcedAt].some((moment) => {
+      if (!moment) {
+        return false;
+      }
+      const established = new Date(moment).getTime();
+      return !Number.isNaN(established) && trusted < established - CLOCK_TOLERANCE_MS;
+    });
   }
 
   /**

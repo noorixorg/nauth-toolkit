@@ -25,6 +25,14 @@ import {
 import { VerifyPhoneWithCodeBySubDTO } from '../dto/verify-phone-by-sub.dto';
 import * as crypto from 'crypto';
 import { ensureValidatedDto } from '../utils/dto-validator';
+import {
+  DESTINATION_HASH_KEY,
+  codesMatch,
+  consumeToken,
+  hashDestination,
+  isIssuedFor,
+  reserveAttempt,
+} from './verification-code';
 
 /**
  * Phone Verification Service (Core)
@@ -145,7 +153,10 @@ export class PhoneVerificationService {
       where: { userId: user.id, type: 'phone' },
       order: { createdAt: 'DESC' },
     })) as IVerificationToken | null;
-    if (lastToken) {
+    // A code sent to a previous number does not hold back one for the current number: it can
+    // no longer be used, so the new number needs its own. Re-linking it instead would let the
+    // old code verify a number it was never sent to.
+    if (lastToken && isIssuedFor(lastToken, user.phone)) {
       const secondsSinceLastSend = (Date.now() - lastToken.createdAt.getTime()) / 1000;
       this.logger?.debug?.(
         `Phone last token: tokenId=${lastToken.id}, createdAt=${lastToken.createdAt.toISOString()}, secondsSince=${secondsSinceLastSend.toFixed(1)}s`,
@@ -203,6 +214,8 @@ export class PhoneVerificationService {
       attempts: 0,
       ipAddress,
       userAgent,
+      // The code only verifies the number it is about to be sent to
+      metadata: { [DESTINATION_HASH_KEY]: hashDestination(user.phone) },
     });
 
     const saved = (await this.verificationTokenRepo.save(verificationToken)) as unknown as IVerificationToken;
@@ -514,32 +527,140 @@ export class PhoneVerificationService {
   async verifyPhoneWithCode(dto: VerifyPhoneWithCodeDTO): Promise<VerifyPhoneResponseDTO> {
     dto = await ensureValidatedDto(VerifyPhoneWithCodeDTO, dto);
     const { phone, code, challengeSessionId } = dto;
-    // Find all unused tokens matching the code and type
-    // If challengeSessionId is provided, ensure token belongs to specific session
-    const whereClause = {
-      type: 'phone' as const,
-      code,
-      usedAt: IsNull(),
-      ...(challengeSessionId !== undefined && { challengeSessionId }), // Include if provided
-    };
+    // Get verification attempt rate limit configuration from config
+    const maxAttempts = this.config.signup?.phoneVerification?.maxAttempts ?? 3;
+    const maxAttemptsPerUser = this.config.signup?.phoneVerification?.maxAttemptsPerUser ?? 10;
+    const maxAttemptsPerIP = this.config.signup?.phoneVerification?.maxAttemptsPerIP ?? 20;
+    const attemptWindow = this.config.signup?.phoneVerification?.attemptWindow ?? 3600; // 1 hour
+    const clientInfo = this.clientInfoService.get();
 
-    const candidateTokens = (await this.verificationTokenRepo.find({
-      where: whereClause,
-      order: { createdAt: 'DESC' },
-    })) as unknown as IVerificationToken[];
+    // Rate limit by IP: counted for every attempt, including one that matches no account
+    if (clientInfo.ipAddress) {
+      const ipRateLimitKey = `verify-attempts:ip:${clientInfo.ipAddress}`;
+      const ipAttempts = await this.storageAdapter.incr(ipRateLimitKey);
 
-    // Resolve the token whose user has the given phone
-    let matched: { token: IVerificationToken; user: IUser } | null = null;
-    for (const token of candidateTokens) {
-      const user = (await this.userRepo.findOne({ where: { id: token.userId } })) as IUser | null;
-      if (user && user.phone === phone) {
-        matched = { token, user };
-        break;
+      if (ipAttempts === 1) {
+        await this.storageAdapter.expire(ipRateLimitKey, attemptWindow);
+      }
+
+      if (ipAttempts > maxAttemptsPerIP) {
+        throw new NAuthException(
+          AuthErrorCode.VERIFICATION_TOO_MANY_ATTEMPTS,
+          'Too many verification attempts from this IP. Please try again later.',
+        );
       }
     }
 
-    if (!matched) {
+    // ============================================================================
+    // Resolve the accounts holding this number, then each one's outstanding code
+    // ============================================================================
+    // SECURITY: tokens are found through the phone number, never through the submitted
+    // code. Looking them up by code meant a wrong guess matched nothing, so no attempt
+    // counter or rate limit ever saw it and guessing was unlimited. With duplicate phone
+    // numbers several accounts can hold the number; the code decides which one is meant.
+    const holders = (await this.userRepo.find({ where: { phone } })) as unknown as IUser[];
+    const candidates: Array<{ token: IVerificationToken; user: IUser }> = [];
+    for (const holder of holders) {
+      const outstanding = (await this.verificationTokenRepo.findOne({
+        where: {
+          userId: holder.id,
+          type: 'phone' as const,
+          usedAt: IsNull(),
+          ...(challengeSessionId !== undefined && { challengeSessionId }), // Include if provided
+        },
+        order: { createdAt: 'DESC' },
+      })) as IVerificationToken | null;
+      // A code sent to a number the account no longer has does not verify this one
+      if (outstanding && isIssuedFor(outstanding, phone)) {
+        candidates.push({ token: outstanding, user: holder });
+      }
+    }
+
+    if (candidates.length === 0) {
       throw new NAuthException(AuthErrorCode.VERIFICATION_CODE_INVALID, 'Invalid or expired verification code');
+    }
+
+    // Rate limit verification attempts per user (not just per token)
+    for (const candidate of candidates) {
+      const userRateLimitKey = `verify-attempts:user:${candidate.user.id}`;
+      const userAttempts = await this.storageAdapter.incr(userRateLimitKey);
+
+      if (userAttempts === 1) {
+        await this.storageAdapter.expire(userRateLimitKey, attemptWindow);
+      }
+
+      if (userAttempts > maxAttemptsPerUser) {
+        throw new NAuthException(
+          AuthErrorCode.VERIFICATION_TOO_MANY_ATTEMPTS,
+          'Too many verification attempts. Please try again later.',
+        );
+      }
+    }
+
+    // ============================================================================
+    // Count this attempt against every code it could be for, BEFORE comparing
+    // The increment is atomic and conditional, so the limit holds under concurrent guesses.
+    // ============================================================================
+    const unexpired = candidates.filter(({ token: candidate }) =>
+      typeof candidate.isExpired === 'function' ? !candidate.isExpired() : candidate.expiresAt.getTime() > Date.now(),
+    );
+    if (unexpired.length === 0) {
+      throw new NAuthException(AuthErrorCode.VERIFICATION_CODE_EXPIRED, 'Verification code has expired');
+    }
+
+    const counted: Array<{ token: IVerificationToken; user: IUser }> = [];
+    for (const candidate of unexpired) {
+      if (await reserveAttempt(this.verificationTokenRepo, candidate.token.id, maxAttempts)) {
+        candidate.token.attempts += 1;
+        counted.push(candidate);
+      }
+    }
+    if (counted.length === 0) {
+      throw new NAuthException(
+        AuthErrorCode.VERIFICATION_TOO_MANY_ATTEMPTS,
+        'Too many failed attempts. Request a new code.',
+        {
+          maxAttempts,
+          currentAttempts: unexpired[0].token.attempts,
+        },
+      );
+    }
+
+    const matched = counted.find((candidate) => codesMatch(candidate.token.code, code));
+    if (!matched) {
+      const { token: failedToken, user: failedUser } = counted[0];
+      this.logger?.debug?.(
+        `Phone verification failed: phone=${this.maskPhone(phone)}, attempts=${failedToken.attempts}/${maxAttempts}`,
+      );
+
+      // ============================================================================
+      // Audit: Record phone verification failure
+      // ============================================================================
+      try {
+        await this.auditService?.recordEvent({
+          userId: failedUser.id,
+          eventType: AuthAuditEventType.PHONE_VERIFICATION_FAILED,
+          eventStatus: 'FAILURE',
+          reason: 'invalid_code',
+          // Client info automatically included from context
+          description: 'Invalid verification code provided',
+          metadata: {
+            attempts: failedToken.attempts,
+            phone: this.maskPhone(phone),
+          },
+        });
+      } catch (auditError) {
+        // Non-blocking: Log but continue
+        const errorMessage = auditError instanceof Error ? auditError.message : 'Unknown error';
+        this.logger?.error?.(`Failed to record PHONE_VERIFICATION_FAILED audit event: ${errorMessage}`, {
+          error: auditError,
+          userId: failedUser.id,
+        });
+      }
+
+      throw new NAuthException(AuthErrorCode.VERIFICATION_CODE_INVALID, 'Invalid verification code', {
+        attemptsRemaining: Math.max(0, maxAttempts - failedToken.attempts),
+      });
     }
 
     const { token, user } = matched;
@@ -559,109 +680,11 @@ export class PhoneVerificationService {
     // Store initial verification status to detect changes
     const wasPhoneVerified = Boolean(user.isPhoneVerified);
 
-    // Get verification attempt rate limit configuration from config
-    const maxAttemptsPerUser = this.config.signup?.phoneVerification?.maxAttemptsPerUser ?? 10;
-    const maxAttemptsPerIP = this.config.signup?.phoneVerification?.maxAttemptsPerIP ?? 20;
-    const attemptWindow = this.config.signup?.phoneVerification?.attemptWindow ?? 3600; // 1 hour
-
-    // Rate limit verification attempts per user (not just per token)
-    const userRateLimitKey = `verify-attempts:user:${user.id}`;
-    const userAttempts = await this.storageAdapter.incr(userRateLimitKey);
-
-    if (userAttempts === 1) {
-      await this.storageAdapter.expire(userRateLimitKey, attemptWindow);
+    // Mark the code used. Conditional on it still being unused, so one code cannot be
+    // redeemed by two requests at once.
+    if (!(await consumeToken(this.verificationTokenRepo, token.id))) {
+      throw new NAuthException(AuthErrorCode.VERIFICATION_CODE_INVALID, 'Invalid or expired verification code');
     }
-
-    if (userAttempts > maxAttemptsPerUser) {
-      throw new NAuthException(
-        AuthErrorCode.VERIFICATION_TOO_MANY_ATTEMPTS,
-        'Too many verification attempts. Please try again later.',
-      );
-    }
-
-    // Also rate limit by IP
-    const clientInfo = this.clientInfoService.get();
-    if (clientInfo.ipAddress) {
-      const ipRateLimitKey = `verify-attempts:ip:${clientInfo.ipAddress}`;
-      const ipAttempts = await this.storageAdapter.incr(ipRateLimitKey);
-
-      if (ipAttempts === 1) {
-        await this.storageAdapter.expire(ipRateLimitKey, attemptWindow);
-      }
-
-      if (ipAttempts > maxAttemptsPerIP) {
-        throw new NAuthException(
-          AuthErrorCode.VERIFICATION_TOO_MANY_ATTEMPTS,
-          'Too many verification attempts from this IP. Please try again later.',
-        );
-      }
-    }
-
-    // Expiry check (use entity method if provided)
-    const isExpired =
-      typeof token.isExpired === 'function' ? !!token.isExpired() : token.expiresAt.getTime() <= Date.now();
-    if (isExpired) {
-      throw new NAuthException(AuthErrorCode.VERIFICATION_CODE_EXPIRED, 'Verification code has expired');
-    }
-
-    // Attempts check (use entity method if provided)
-    const maxAttempts = this.config.signup?.phoneVerification?.maxAttempts ?? 3;
-    const tooManyAttempts =
-      typeof token.maxAttemptsExceeded === 'function'
-        ? !!token.maxAttemptsExceeded(maxAttempts)
-        : token.attempts >= maxAttempts;
-    if (tooManyAttempts) {
-      throw new NAuthException(
-        AuthErrorCode.VERIFICATION_TOO_MANY_ATTEMPTS,
-        'Too many failed attempts. Request a new code.',
-        {
-          maxAttempts,
-          currentAttempts: token.attempts,
-        },
-      );
-    }
-
-    // Increment attempts even on success to prevent reuse by race
-    token.attempts += 1;
-    if (token.code !== code) {
-      await this.verificationTokenRepo.save(token);
-      this.logger?.debug?.(
-        `Phone verification failed: phone=${this.maskPhone(phone)}, attempts=${token.attempts}/${maxAttempts}`,
-      );
-
-      // ============================================================================
-      // Audit: Record phone verification failure
-      // ============================================================================
-      try {
-        await this.auditService?.recordEvent({
-          userId: user.id,
-          eventType: AuthAuditEventType.PHONE_VERIFICATION_FAILED,
-          eventStatus: 'FAILURE',
-          reason: 'invalid_code',
-          // Client info automatically included from context
-          description: 'Invalid verification code provided',
-          metadata: {
-            attempts: token.attempts,
-            phone: this.maskPhone(phone),
-          },
-        });
-      } catch (auditError) {
-        // Non-blocking: Log but continue
-        const errorMessage = auditError instanceof Error ? auditError.message : 'Unknown error';
-        this.logger?.error?.(`Failed to record PHONE_VERIFICATION_FAILED audit event: ${errorMessage}`, {
-          error: auditError,
-          userId: user.id,
-        });
-      }
-
-      throw new NAuthException(AuthErrorCode.VERIFICATION_CODE_INVALID, 'Invalid verification code', {
-        attemptsRemaining: Math.max(0, maxAttempts - token.attempts),
-      });
-    }
-
-    // Mark token used
-    token.usedAt = new Date();
-    await this.verificationTokenRepo.save(token);
 
     // Update user flags - only update if not already verified to avoid unnecessary DB write
     if (!wasPhoneVerified) {
@@ -806,18 +829,17 @@ export class PhoneVerificationService {
     const attemptWindow = this.config.signup?.phoneVerification?.attemptWindow ?? 3600; // 1 hour
     const clientInfo = this.clientInfoService.get();
 
-    // Find verification token
-    // Query for unused tokens matching the code (order by newest first)
-    // Ensure code is a string (database stores as varchar/string)
-    // TypeORM may receive code as number from JSON, so convert to string for query
-    const codeString = String(code);
+    // Find the outstanding code for this user (newest first).
+    // If challengeSessionId is provided, the code must belong to that specific session.
+    //
+    // SECURITY: the submitted code is deliberately NOT part of the lookup. Matching on it
+    // meant a wrong guess never found the token, so its attempt counter, the per-user limit
+    // and the challenge attempt limit were never reached and guessing was unlimited.
     // SECURITY: never log the submitted code — it is a live OTP. Log correlation ids only.
     this.logger?.debug?.(`Looking for verification token: sub=${sub}, userId=${user.id}`);
-    // If challengeSessionId is provided, ensure token belongs to specific session
     const whereClause = {
       userId: user.id,
       type: 'phone' as const,
-      code: codeString,
       usedAt: IsNull(),
       ...(challengeSessionId !== undefined && { challengeSessionId }), // Include if provided
     };
@@ -829,7 +851,7 @@ export class PhoneVerificationService {
 
     // ============================================================================
     // Security: Increment IP rate limit for invalid attempts only
-    // This prevents brute force attacks while allowing valid codes through
+    // Valid codes are not blocked by it; the per-code attempt limit below is what bounds guessing
     // ============================================================================
     const incrementIPRateLimit = async (): Promise<void> => {
       if (clientInfo.ipAddress) {
@@ -849,10 +871,9 @@ export class PhoneVerificationService {
       }
     };
 
-    if (!verificationToken) {
-      this.logger?.warn?.(
-        `Phone verification token not found: sub=${sub}, code=${codeString}, originalCodeType=${typeof code}, userId=${user.id}`,
-      );
+    // No outstanding code, or the code was sent to a number this account no longer has
+    if (!verificationToken || !isIssuedFor(verificationToken, user.phone)) {
+      this.logger?.warn?.(`Phone verification token not found: sub=${sub}, userId=${user.id}`);
       // Invalid attempt - increment IP rate limit
       await incrementIPRateLimit();
       throw new NAuthException(AuthErrorCode.VERIFICATION_CODE_INVALID, 'Invalid or expired verification code');
@@ -868,12 +889,13 @@ export class PhoneVerificationService {
       throw new NAuthException(AuthErrorCode.VERIFICATION_CODE_EXPIRED, 'Verification code has expired');
     }
 
+    // ============================================================================
+    // Security: count this attempt against the code BEFORE comparing (configurable, default 3)
+    // The increment is atomic and conditional, so the limit holds under concurrent guesses.
+    // ============================================================================
     const maxAttempts = this.config.signup?.phoneVerification?.maxAttempts ?? 3;
-    const tooManyAttempts =
-      typeof verificationToken.maxAttemptsExceeded === 'function'
-        ? !!verificationToken.maxAttemptsExceeded(maxAttempts)
-        : verificationToken.attempts >= maxAttempts;
-    if (tooManyAttempts) {
+    const attemptReserved = await reserveAttempt(this.verificationTokenRepo, verificationToken.id, maxAttempts);
+    if (!attemptReserved) {
       // Token exceeded max attempts - increment IP rate limit
       await incrementIPRateLimit();
       throw new NAuthException(
@@ -885,10 +907,10 @@ export class PhoneVerificationService {
         },
       );
     }
+    verificationToken.attempts += 1;
 
     // ============================================================================
     // Security: Rate limit verification attempts per user (for invalid attempts only)
-    // This prevents users from exhausting their own tokens through repeated attempts
     // Valid codes should not be blocked by user rate limits
     // ============================================================================
     const maxAttemptsPerUser = this.config.signup?.phoneVerification?.maxAttemptsPerUser ?? 10;
@@ -910,16 +932,8 @@ export class PhoneVerificationService {
       }
     };
 
-    verificationToken.attempts += 1;
-    // Compare normalized codes (trim whitespace for comparison)
-    const storedCode = String(verificationToken.code).trim();
-    const providedCode = String(code).trim();
-    if (storedCode !== providedCode) {
-      // Invalid code - increment both IP and user rate limits
-      await incrementIPRateLimit();
-      await incrementUserRateLimit();
-
-      await this.verificationTokenRepo.save(verificationToken);
+    // Invalid code - the attempt stays counted
+    if (!codesMatch(verificationToken.code, code)) {
       this.logger?.debug?.(
         `Phone verification failed: sub=${sub}, attempts=${verificationToken.attempts}/${maxAttempts}`,
       );
@@ -949,6 +963,10 @@ export class PhoneVerificationService {
         });
       }
 
+      // Invalid code - increment both IP and user rate limits
+      await incrementIPRateLimit();
+      await incrementUserRateLimit();
+
       throw new NAuthException(AuthErrorCode.VERIFICATION_CODE_INVALID, 'Invalid verification code', {
         attemptsRemaining: Math.max(0, maxAttempts - verificationToken.attempts),
       });
@@ -959,8 +977,11 @@ export class PhoneVerificationService {
     // Valid codes should always be allowed through
     // ============================================================================
 
-    verificationToken.usedAt = new Date();
-    await this.verificationTokenRepo.save(verificationToken);
+    // Mark the code used. Conditional on it still being unused, so one code cannot be
+    // redeemed by two requests at once.
+    if (!(await consumeToken(this.verificationTokenRepo, verificationToken.id))) {
+      throw new NAuthException(AuthErrorCode.VERIFICATION_CODE_INVALID, 'Invalid or expired verification code');
+    }
 
     // ============================================================================
     // Only update user if phone is not already verified to avoid unnecessary DB write
@@ -1111,7 +1132,7 @@ export class PhoneVerificationService {
       where: { userId: user.id, type: 'phone' },
       order: { createdAt: 'DESC' },
     })) as IVerificationToken | null;
-    if (lastToken) {
+    if (lastToken && isIssuedFor(lastToken, user.phone)) {
       const secondsSinceLastSend = (Date.now() - lastToken.createdAt.getTime()) / 1000;
       if (secondsSinceLastSend < resendDelay) {
         const waitSeconds = Math.ceil(resendDelay - secondsSinceLastSend);

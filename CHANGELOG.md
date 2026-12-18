@@ -5,6 +5,38 @@ All notable changes to nauth-toolkit will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.8.7] - 2026-12-19
+
+### Security
+
+- **Account takeover through social auto-link.** Affects apps with `autoLink: true` on any social provider. Upgrade, or set `autoLink: false` until you can.
+  - Someone could sign up with another person's email, or change their own account to it, and leave it unverified. When the real owner used social login, the accounts were linked and the old password, phone, MFA and sessions kept working. These are now removed when the email's owner is proven.
+  - A social login was linked to an account with a verified email even when the provider had not verified the email. Linking now always requires a provider-verified email.
+  - **Action required:** accounts linked before this release are not cleaned up. The [v0.8.7 changelog](https://nauth.dev/changelog/v0.8.7) has queries to find the ones to review.
+- **Verification codes could be guessed without limit.** Email, SMS and MFA codes had no working attempt limit, and password reset codes lost theirs under concurrent requests. Each code now allows `maxAttempts` wrong guesses (default 3). See [rate limiting](https://nauth.dev/docs/guides/rate-limiting).
+- **A code could verify an address it was never sent to.** After the account's email or phone changed, a code sent to the old address still marked the new one verified. Codes now only verify the address they were sent to.
+- **Rotated refresh tokens kept working** until they expired. An old token is now refused after `jwt.refreshToken.rotationGracePeriod` (default 30 seconds), and revokes the session when `reuseDetection` is on. See [token rotation](https://nauth.dev/docs/concepts/token-management#token-rotation).
+- **MFA codes could be guessed across sign-ins.** A sign-in allowed three wrong codes, but nothing counted them across sign-ins, so a known password was enough to keep guessing an authenticator code. After `mfa.maxAttemptsPerUser` failures (default 10) within `mfa.attemptWindow` (default one hour), verification is refused with `VERIFY_TOO_MANY_ATTEMPTS`. See [verification attempts](https://nauth.dev/docs/concepts/configuration#verification-attempts).
+- **NestJS: CSRF protection did nothing unless `security.csrf` was set.** It is now on by default with `cookies` or `hybrid` delivery, as it already was in Express and Fastify. See [CsrfGuard](https://nauth.dev/docs/api/nestjs/guards/csrf-guard).
+- **A social login was signed in with an email its provider had not verified**, even where the app requires verified emails. It now returns `VERIFY_EMAIL` first.
+- **The shipped refresh route handed the httpOnly refresh cookie's tokens back in the response body** on JSON routes in `hybrid` delivery. It now reads the cookie only where tokens go back as cookies.
+- **Requests already running when an account was claimed, or its sessions revoked, still went through**, and could leave an API key, password, phone, MFA device, linked login or session behind. Credential writes now re-check the caller's session as they are written, and a sign-in is withdrawn if the account changed under it.
+- **Facebook native login accepted a token issued to another app.** Affects apps that verify Facebook access tokens from a mobile client.
+- **`AuthService.updateUserAttributes()` could edit another account** when given an unfiltered request body containing `sub`. The shipped routes were not affected.
+- Also fixed: API keys and OpenID Connect sessions of a disabled user kept working; a device remembered before MFA was enrolled or before a password reset still skipped MFA; a login or password change already in progress survived a password reset or account claim.
+
+### Fixed
+
+- Backup codes never verified and password history was not enforced on PostgreSQL. Codes already issued work after upgrading; no migration is needed.
+
+### Changed
+
+- Users who signed up with a password, never verified their email, then use social login must set their password, phone and MFA again. Accounts with a verified email link as before. See [account linking](https://nauth.dev/docs/guides/social/how-social-login-works#account-linking).
+- Three wrong codes end a challenge with `CHALLENGE_MAX_ATTEMPTS` and the user signs in again. This limit was documented but did not apply to email or SMS codes.
+- Changing or resetting a password, or enrolling MFA for the first time, means remembered devices pass MFA once more.
+- **NestJS with `cookies` or `hybrid` delivery and no `security.csrf` block:** responses now set a `nauth_csrf_token` cookie and authenticated writes need the `x-csrf-token` header (without it: `401 AUTH_CSRF_TOKEN_MISSING`). The client SDK sends it already. A frontend on a different site from the API cannot read that cookie: set `security.csrf: { enabled: false }` there.
+- Social login no longer skips email verification. When `signup.verificationMethod` is `'email'` or `'both'`, a sign-in returns `VERIFY_EMAIL` if the account's email is unverified: the provider did not verify it, or the user changed it afterwards and never confirmed it. Provider-verified emails, Apple relay addresses included, are unaffected. See [challenges after social login](https://nauth.dev/docs/guides/social/how-social-login-works#challenges-after-social-login).
+
 ## [0.8.6] - 2026-12-18
 
 ### Fixed

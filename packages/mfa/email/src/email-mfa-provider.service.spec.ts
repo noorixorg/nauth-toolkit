@@ -61,6 +61,8 @@ describe('EmailMFAProviderService', () => {
     mockUserRepository = {
       findOne: jest.fn(),
       save: jest.fn(),
+      // MFA flags are written with a targeted update, not a save of the whole entity
+      update: jest.fn().mockResolvedValue({ affected: 1 }),
     } as any;
 
     mockEmailVerificationService = {
@@ -510,6 +512,7 @@ describe('EmailMFAProviderService', () => {
         .fn()
         .mockResolvedValue({ id: 1, sub: 'user-123', mfaEnabled, mfaMethods: previousMethods });
       userRepository.save = jest.fn().mockResolvedValue(undefined);
+      userRepository.update = jest.fn().mockResolvedValue({ affected: 1 });
       deviceRepository.find = jest.fn().mockResolvedValue(devices);
     }
 

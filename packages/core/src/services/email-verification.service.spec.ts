@@ -1,5 +1,6 @@
-import { Repository } from 'typeorm';
+import { LessThan, Repository } from 'typeorm';
 import { EmailVerificationService } from './email-verification.service';
+import { hashDestination } from './verification-code';
 import { NAuthException } from '../exceptions/nauth.exception';
 import { ClientInfoService } from './client-info.service';
 import { EmailProvider } from '../interfaces/provider.interface';
@@ -134,7 +135,10 @@ describe('EmailVerificationService', () => {
       create: jest.fn(),
       save: jest.fn(),
       findOne: jest.fn(),
-      update: jest.fn().mockResolvedValue({ affected: 0 } as any),
+      // Consuming a code is a conditional update; one row affected means it was still unused
+      update: jest.fn().mockResolvedValue({ affected: 1 } as any),
+      // Counting an attempt is a conditional increment; one row affected means an attempt was left
+      increment: jest.fn().mockResolvedValue({ affected: 1 } as any),
       count: jest.fn(),
     } as any;
 
@@ -432,6 +436,43 @@ describe('EmailVerificationService', () => {
       expect(mockVerificationTokenRepository.update).not.toHaveBeenCalledWith(
         { id: outstandingToken.id },
         expect.objectContaining({ challengeSessionId: expect.anything() }),
+      );
+    });
+
+    it('should record which address the code was sent to', async () => {
+      mockUserRepository.findOne.mockResolvedValue(mockUser as any);
+      mockVerificationTokenRepository.findOne.mockResolvedValue(null);
+      mockVerificationTokenRepository.create.mockReturnValue(mockVerificationToken as any);
+      mockVerificationTokenRepository.save.mockResolvedValue(mockVerificationToken as any);
+
+      await service.sendVerificationEmail({ sub: TEST_USER_SUB });
+
+      expect(mockVerificationTokenRepository.create).toHaveBeenCalledWith(
+        expect.objectContaining({ metadata: { destinationHash: hashDestination('test@example.com') } }),
+      );
+    });
+
+    it('should send a fresh code at once when the outstanding one went to a previous address', async () => {
+      // An unused code sent seconds ago, but to the address the account had before
+      const codeForOldAddress = {
+        ...mockVerificationToken,
+        createdAt: new Date(Date.now() - 5000),
+        metadata: { destinationHash: hashDestination('old@example.com') },
+      };
+      mockUserRepository.findOne.mockResolvedValue(mockUser as any);
+      mockVerificationTokenRepository.findOne.mockResolvedValue(codeForOldAddress as any);
+      mockVerificationTokenRepository.create.mockReturnValue(mockVerificationToken as any);
+      mockVerificationTokenRepository.save.mockResolvedValue(mockVerificationToken as any);
+
+      await service.sendVerificationEmail({ sub: TEST_USER_SUB, challengeSessionId: 9 });
+
+      // Not re-linked to the new challenge (that would let the old code verify the new address)
+      expect(mockVerificationTokenRepository.update).not.toHaveBeenCalledWith({ id: 456 }, { challengeSessionId: 9 });
+      expect(mockEmailProvider.sendVerificationEmail).toHaveBeenCalledWith(
+        'test@example.com',
+        expect.any(String),
+        undefined,
+        expect.any(Number),
       );
     });
 
@@ -883,29 +924,104 @@ describe('EmailVerificationService', () => {
       }
     });
 
-    it('should throw NAuthException after max attempts', async () => {
-      const exhaustedToken = {
-        ...mockVerificationToken,
-        attempts: 3,
-        isExpired: jest.fn().mockReturnValue(false),
-        maxAttemptsExceeded: jest.fn().mockReturnValue(true),
-      };
+    it('should refuse even the correct code once the code has no attempts left', async () => {
       mockUserRepository.findOne.mockResolvedValue(mockUser as any);
-      mockStorageAdapter.incr.mockResolvedValue(1);
-      mockStorageAdapter.expire.mockResolvedValue();
-      mockVerificationTokenRepository.findOne.mockResolvedValue(exhaustedToken as any);
+      mockVerificationTokenRepository.findOne.mockResolvedValue({ ...mockVerificationToken, attempts: 3 } as any);
+      // The conditional increment matches no row: the attempt limit is already reached
+      mockVerificationTokenRepository.increment.mockResolvedValue({ affected: 0 } as any);
 
-      try {
-        await service.verifyEmailWithCode({
-          email: 'test@example.com',
-          code: '123456',
-          challengeSessionId: 1,
-        });
-        fail('Should have thrown NAuthException');
-      } catch (error: any) {
-        expect(error).toBeInstanceOf(NAuthException);
-        expect(error.code).toBe(AuthErrorCode.VERIFICATION_TOO_MANY_ATTEMPTS);
-      }
+      await expect(
+        service.verifyEmailWithCode({ email: 'test@example.com', code: '123456', challengeSessionId: 1 }),
+      ).rejects.toMatchObject({ code: AuthErrorCode.VERIFICATION_TOO_MANY_ATTEMPTS });
+
+      expect(mockVerificationTokenRepository.update).not.toHaveBeenCalled();
+      expect(mockUserRepository.update).not.toHaveBeenCalled();
+    });
+
+    it('should find the outstanding code without using the submitted code', async () => {
+      mockUserRepository.findOne.mockResolvedValue(mockUser as any);
+      mockVerificationTokenRepository.findOne.mockResolvedValue({
+        ...mockVerificationToken,
+        attempts: 0,
+        code: '999999',
+      } as any);
+
+      await expect(
+        service.verifyEmailWithCode({ email: 'test@example.com', code: '123456', challengeSessionId: 1 }),
+      ).rejects.toMatchObject({ code: AuthErrorCode.VERIFICATION_CODE_INVALID });
+
+      // A lookup that included the code would never find the token for a wrong guess,
+      // so the guess would never be counted.
+      const where = (mockVerificationTokenRepository.findOne.mock.calls[0][0] as any).where;
+      expect(where).not.toHaveProperty('code');
+      expect(where).toMatchObject({ userId: 123, type: 'email', challengeSessionId: 1 });
+    });
+
+    it('should count the attempt before comparing, with a conditional increment', async () => {
+      mockUserRepository.findOne.mockResolvedValue(mockUser as any);
+      mockVerificationTokenRepository.findOne.mockResolvedValue({
+        ...mockVerificationToken,
+        attempts: 0,
+        code: '999999',
+      } as any);
+
+      await expect(
+        service.verifyEmailWithCode({ email: 'test@example.com', code: '123456', challengeSessionId: 1 }),
+      ).rejects.toMatchObject({
+        code: AuthErrorCode.VERIFICATION_CODE_INVALID,
+        details: { attemptsRemaining: 2 },
+      });
+
+      expect(mockVerificationTokenRepository.increment).toHaveBeenCalledTimes(1);
+      const [criteria, column, amount] = mockVerificationTokenRepository.increment.mock.calls[0] as any[];
+      expect(criteria.id).toBe(456);
+      // Only while unused and below the limit
+      expect(criteria.usedAt).toBeDefined();
+      expect(criteria.attempts).toBeDefined();
+      expect(column).toBe('attempts');
+      expect(amount).toBe(1);
+    });
+
+    it('should reject a code that was sent to a previous address', async () => {
+      // The account moved to a new address after the code went out
+      mockUserRepository.findOne.mockResolvedValue({ ...mockUser, email: 'new@example.com' } as any);
+      mockVerificationTokenRepository.findOne.mockResolvedValue({
+        ...mockVerificationToken,
+        metadata: { destinationHash: hashDestination('old@example.com') },
+      } as any);
+
+      await expect(
+        service.verifyEmailWithCode({ email: 'new@example.com', code: '123456', challengeSessionId: 1 }),
+      ).rejects.toMatchObject({ code: AuthErrorCode.VERIFICATION_CODE_INVALID });
+
+      expect(mockVerificationTokenRepository.increment).not.toHaveBeenCalled();
+      expect(mockUserRepository.update).not.toHaveBeenCalled();
+    });
+
+    it('should accept a code that was sent to the current address', async () => {
+      mockUserRepository.findOne.mockResolvedValue(mockUser as any);
+      mockVerificationTokenRepository.findOne.mockResolvedValue({
+        ...mockVerificationToken,
+        metadata: { destinationHash: hashDestination('Test@Example.com ') },
+      } as any);
+
+      const result = await service.verifyEmailWithCode({ email: 'test@example.com', code: '123456' });
+
+      expect(result.message).toBeDefined();
+      expect(mockUserRepository.update).toHaveBeenCalledWith(123, { isEmailVerified: true, isActive: true });
+    });
+
+    it('should not verify when another request consumed the code first', async () => {
+      mockUserRepository.findOne.mockResolvedValue(mockUser as any);
+      mockVerificationTokenRepository.findOne.mockResolvedValue({ ...mockVerificationToken } as any);
+      // The conditional consume matches no row: the code was used a moment ago
+      mockVerificationTokenRepository.update.mockResolvedValue({ affected: 0 } as any);
+
+      await expect(
+        service.verifyEmailWithCode({ email: 'test@example.com', code: '123456', challengeSessionId: 1 }),
+      ).rejects.toMatchObject({ code: AuthErrorCode.VERIFICATION_CODE_INVALID });
+
+      expect(mockUserRepository.update).not.toHaveBeenCalled();
     });
 
     it('should increment attempts on invalid code', async () => {
@@ -929,10 +1045,10 @@ describe('EmailVerificationService', () => {
         fail('Should have thrown NAuthException');
       } catch (error: any) {
         expect(error.code).toBe(AuthErrorCode.VERIFICATION_CODE_INVALID);
-        expect(mockVerificationTokenRepository.save).toHaveBeenCalledWith(
-          (expect as any).objectContaining({
-            attempts: 1, // Incremented
-          }),
+        expect(mockVerificationTokenRepository.increment).toHaveBeenCalledWith(
+          (expect as any).objectContaining({ id: 456 }),
+          'attempts',
+          1,
         );
         expect(mockAuditService.recordEvent).toHaveBeenCalledWith(
           (expect as any).objectContaining({
@@ -1081,52 +1197,6 @@ describe('EmailVerificationService', () => {
       }
     });
 
-    it('should check max attempts using method if available', async () => {
-      const tokenWithMethod = {
-        ...mockVerificationToken,
-        maxAttemptsExceeded: jest.fn().mockReturnValue(true),
-      };
-      mockUserRepository.findOne.mockResolvedValue(mockUser as any);
-      mockStorageAdapter.incr.mockResolvedValue(1);
-      mockStorageAdapter.expire.mockResolvedValue();
-      mockVerificationTokenRepository.findOne.mockResolvedValue(tokenWithMethod as any);
-
-      try {
-        await service.verifyEmailWithCode({
-          email: 'test@example.com',
-          code: '123456',
-          challengeSessionId: 1,
-        });
-        fail('Should have thrown NAuthException');
-      } catch (error: any) {
-        expect(error.code).toBe(AuthErrorCode.VERIFICATION_TOO_MANY_ATTEMPTS);
-        expect(tokenWithMethod.maxAttemptsExceeded).toHaveBeenCalledWith(3);
-      }
-    });
-
-    it('should check max attempts using attempts field if method not available', async () => {
-      const tokenWithoutMethod = {
-        ...mockVerificationToken,
-        attempts: 3,
-        maxAttemptsExceeded: undefined,
-      };
-      mockUserRepository.findOne.mockResolvedValue(mockUser as any);
-      mockStorageAdapter.incr.mockResolvedValue(1);
-      mockStorageAdapter.expire.mockResolvedValue();
-      mockVerificationTokenRepository.findOne.mockResolvedValue(tokenWithoutMethod as any);
-
-      try {
-        await service.verifyEmailWithCode({
-          email: 'test@example.com',
-          code: '123456',
-          challengeSessionId: 1,
-        });
-        fail('Should have thrown NAuthException');
-      } catch (error: any) {
-        expect(error.code).toBe(AuthErrorCode.VERIFICATION_TOO_MANY_ATTEMPTS);
-      }
-    });
-
     it('should use custom maxAttempts config', async () => {
       mockConfig.signup!.emailVerification!.maxAttempts = 5;
       service = new EmailVerificationService(
@@ -1141,29 +1211,23 @@ describe('EmailVerificationService', () => {
         mockAuditService,
       );
 
-      const tokenWithMethod = {
-        ...mockVerificationToken,
-        attempts: 5, // Equal to custom limit of 5 (should exceed)
-        maxAttemptsExceeded: jest.fn((max: number) => {
-          return 5 >= max; // Should return true when attempts >= max
-        }),
-      };
       mockUserRepository.findOne.mockResolvedValue(mockUser as any);
-      mockStorageAdapter.incr.mockResolvedValue(1);
-      mockStorageAdapter.expire.mockResolvedValue();
-      mockVerificationTokenRepository.findOne.mockResolvedValue(tokenWithMethod as any);
+      mockVerificationTokenRepository.findOne.mockResolvedValue({
+        ...mockVerificationToken,
+        attempts: 0,
+        code: '999999',
+      } as any);
 
-      try {
-        await service.verifyEmailWithCode({
-          email: 'test@example.com',
-          code: '123456',
-          challengeSessionId: 1,
-        });
-        fail('Should have thrown NAuthException');
-      } catch (error: any) {
-        expect(error.code).toBe(AuthErrorCode.VERIFICATION_TOO_MANY_ATTEMPTS);
-        expect(tokenWithMethod.maxAttemptsExceeded).toHaveBeenCalledWith(5);
-      }
+      await expect(
+        service.verifyEmailWithCode({ email: 'test@example.com', code: '123456', challengeSessionId: 1 }),
+      ).rejects.toMatchObject({
+        code: AuthErrorCode.VERIFICATION_CODE_INVALID,
+        details: { attemptsRemaining: 4 },
+      });
+
+      // The limit is enforced by the conditional increment (attempts < 5)
+      const criteria = (mockVerificationTokenRepository.increment.mock.calls[0] as any[])[0];
+      expect(criteria.attempts).toEqual(LessThan(5));
     });
   });
 

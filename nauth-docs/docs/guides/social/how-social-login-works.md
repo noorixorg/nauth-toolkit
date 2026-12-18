@@ -57,7 +57,7 @@ sequenceDiagram
 
 **JSON mode:** The redirect includes an `exchangeToken` query parameter. The frontend calls `POST /auth/social/exchange` to receive tokens in the response body.
 
-**Challenges after social login:** If MFA or phone verification is required, the redirect includes an `exchangeToken` regardless of delivery mode. The frontend calls `/auth/social/exchange` to receive the challenge, completes it, then receives tokens.
+**Challenges after social login:** If MFA, phone verification or [email verification](#challenges-after-social-login) is required, the redirect includes an `exchangeToken` regardless of delivery mode. The frontend calls `/auth/social/exchange` to receive the challenge, completes it, then receives tokens.
 
 ## Configuration
 
@@ -400,12 +400,20 @@ When a user signs in with a social provider and their email matches an existing 
 
 | Setting | Behavior |
 | --- | --- |
-| `autoLink: true` | Social account is automatically linked to the existing account |
+| `autoLink: true` | Social account is automatically linked to the existing account, if the provider verified the email |
 | `autoLink: false` | Returns `SIGNUP_EMAIL_EXISTS` — user must sign in and link via security settings |
 | `allowSignup: true` | New users can create accounts via social login |
 | `allowSignup: false` | Only existing users can use social login |
 
 Emails are matched case-insensitively: a provider returning `John.Smith@Contoso.com` matches an account stored as `john.smith@contoso.com`. New accounts are stored with a lowercased email.
+
+:::warning[Linking to an account with an unverified email]
+Anyone can sign up with someone else's email and leave it unverified. When a social login proves who owns that email, the account is handed to them without anything set up before that point: password, phone, MFA, sessions, trusted devices, API keys and other linked social accounts are removed. The account, its profile and its data stay. Accounts with a verified email are linked unchanged.
+
+With `signup.verificationMethod` set to `'none'` or `'phone'`, emails are never verified, so this applies to every password account the first time its owner uses social login. Set `autoLink: false` to have users sign in and link from security settings instead.
+
+Requests that were already running for the account at that moment do not get through either: a write is rolled back with `AUTH_SESSION_NOT_FOUND`, and a sign-in that was in progress is withdrawn.
+:::
 
 Users can manage linked accounts from their security settings:
 
@@ -423,7 +431,7 @@ After social login, `authMethod` is set to the provider name (e.g., `google`, `a
 
 ## Challenges After Social Login
 
-Social login can return challenges (MFA, phone verification) just like password login. The challenge is returned via the exchange endpoint:
+Social login can return challenges (MFA, phone or email verification) just like password login. The challenge is returned via the exchange endpoint:
 
 1. Backend redirect includes `exchangeToken` in the callback URL
 2. Frontend calls `POST /auth/social/exchange` with the `exchangeToken`
@@ -432,6 +440,10 @@ Social login can return challenges (MFA, phone verification) just like password 
 5. Tokens are issued
 
 In **cookies mode** without challenges, tokens are set as cookies during the redirect — no exchange call needed.
+
+An email the provider has verified is marked verified on the account and needs no code. That covers every Apple sign-in (Hide My Email relay addresses included), Facebook, Google, personal Microsoft accounts, and Microsoft work accounts from a pinned tenant or a tenant with a confirmed domain. An email the provider has **not** verified is treated like one typed into a signup form: with `signup.verificationMethod` set to `'email'` or `'both'` the login returns `VERIFY_EMAIL` and a code is sent to the address, and tokens are issued once it is entered.
+
+The same rule applies to a returning user whose email on the account is unverified, usually because they changed it in your app and have not confirmed the new address. Their next social login returns `VERIFY_EMAIL` for the address on the account, exactly as a password login does. If your app confirms a new address itself, change it with [`AdminAuthService.updateUserAttributes()`](/docs/api/core/services/admin-auth-service#updateuserattributes) and `retainVerification: true`.
 
 ## Frontend Integration
 

@@ -240,7 +240,7 @@ The backend exchanges the code for an Apple access token + ID token, verifies th
 }
 ```
 
-If MFA is configured, the exchange may return a challenge instead — complete it via `/auth/respond-challenge` as described in [How Social Login Works > Challenges](/docs/guides/social/how-social-login-works#challenges-after-social-login).
+The exchange may return a challenge instead (MFA, phone or email verification) — complete it via `/auth/respond-challenge` as described in [How Social Login Works > Challenges](/docs/guides/social/how-social-login-works#challenges-after-social-login).
 
 ## Native iOS: Request and Response Reference
 

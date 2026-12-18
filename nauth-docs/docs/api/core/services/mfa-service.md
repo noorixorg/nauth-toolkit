@@ -1325,7 +1325,7 @@ async verifyCode(dto: VerifyMFACodeDTO): Promise<VerifyMFACodeResponseDTO>
 | `NOT_FOUND`                      | User not found                                                                         | `undefined`                                                       |
 | `VERIFICATION_CODE_INVALID`      | Invalid verification code (SMS/Email methods)                                          | `{ attemptsRemaining: number }` or `undefined`                    |
 | `VERIFICATION_CODE_EXPIRED`      | Verification code has expired (SMS/Email methods)                                      | `undefined`                                                       |
-| `VERIFICATION_TOO_MANY_ATTEMPTS` | Too many verification attempts (SMS/Email methods)                                     | `{ maxAttempts: number, currentAttempts: number }` or `undefined` |
+| `VERIFICATION_TOO_MANY_ATTEMPTS` | Too many attempts on one code (SMS/Email methods), or the user reached `mfa.maxAttemptsPerUser` failed verifications within `mfa.attemptWindow` (any method) | `{ maxAttempts: number, currentAttempts: number }`, `{ retryAfter: number }` or `undefined` |
 
 **Example**
 

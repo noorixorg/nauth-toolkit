@@ -49,7 +49,8 @@ Auto-injected by framework adapters. CSRF protection is handled automatically by
 :::warning[When CSRF Protection is Active]
 CSRF protection is **only enabled** when:
 
-- `tokenDelivery.method` is `'cookies'` or `'hybrid'`
+- `tokenDelivery.method` is `'cookies'` or `'hybrid'` (no `security.csrf` block is needed)
+- `security.csrf.enabled` is not `false`
 - Request method is NOT `GET`, `HEAD`, or `OPTIONS` (safe methods)
 - Route is NOT marked as public (`@Public()` decorator or `nauthPublic` attribute)
 - Path is NOT in `security.csrf.excludedPaths` configuration
@@ -122,6 +123,24 @@ fastify.get(
 
 </TabItem>
 </Tabs>
+
+---
+
+### isEnabled()
+
+Whether CSRF protection is on.
+
+```typescript
+isEnabled(): boolean
+```
+
+**Returns**
+
+- `boolean` - `false` only when `security.csrf.enabled` is `false`
+
+**Errors**
+
+Errors: None. This method never throws errors.
 
 ---
 

@@ -22,6 +22,15 @@ import {
 } from '../dto/verify-email.dto';
 import * as crypto from 'crypto';
 import { ensureValidatedDto } from '../utils/dto-validator';
+import { noteEmailProvenInRequest } from './caller-liveness';
+import {
+  DESTINATION_HASH_KEY,
+  codesMatch,
+  consumeToken,
+  hashDestination,
+  isIssuedFor,
+  reserveAttempt,
+} from './verification-code';
 
 /**
  * Email Verification Service
@@ -126,7 +135,9 @@ export class EmailVerificationService {
     // already been entered doesn't gate the next one — e.g. email MFA setup right after signup,
     // where the newest email token is the VERIFY_EMAIL code the user just used. The
     // rateLimitMax/rateLimitWindow cap above still bounds how many emails go out. See GH #6.
-    if (lastToken && lastToken.usedAt === null) {
+    // A code sent to a previous address does not hold back one for the current address either:
+    // it can no longer be used, so the new address needs its own.
+    if (lastToken && lastToken.usedAt === null && isIssuedFor(lastToken, user.email)) {
       const secondsSinceLastSend = (Date.now() - lastToken.createdAt.getTime()) / 1000;
       if (secondsSinceLastSend < resendDelay) {
         // Still-valid unused code linked to a challenge: reuse it rather than sending another,
@@ -194,6 +205,8 @@ export class EmailVerificationService {
       attempts: 0,
       ipAddress,
       userAgent,
+      // The code only verifies the address it is about to be sent to
+      metadata: { [DESTINATION_HASH_KEY]: hashDestination(user.email) },
     });
 
     await this.verificationTokenRepo.save(verificationToken);
@@ -317,8 +330,9 @@ export class EmailVerificationService {
 
     // A used code doesn't hold back the next one (it's already been entered); only an
     // outstanding unused code gates a resend. The rateLimitMax/rateLimitWindow cap above still
-    // applies. See GH #6.
-    if (lastToken && lastToken.usedAt === null) {
+    // applies. See GH #6. A code sent to a previous address does not hold back one for the
+    // current address either: it can no longer be used, so the new address needs its own.
+    if (lastToken && lastToken.usedAt === null && isIssuedFor(lastToken, user.email)) {
       const secondsSinceLastSend = (Date.now() - lastToken.createdAt.getTime()) / 1000;
       this.logger?.debug?.(
         `Email last token: tokenId=${lastToken.id}, createdAt=${lastToken.createdAt.toISOString()}, secondsSince=${secondsSinceLastSend.toFixed(1)}s`,
@@ -394,6 +408,8 @@ export class EmailVerificationService {
       attempts: 0,
       ipAddress,
       userAgent,
+      // The code only verifies the address it is about to be sent to
+      metadata: { [DESTINATION_HASH_KEY]: hashDestination(user.email) },
     });
 
     await this.verificationTokenRepo.save(verificationToken);
@@ -454,24 +470,28 @@ export class EmailVerificationService {
       throw new NAuthException(AuthErrorCode.NOT_FOUND, 'User not found');
     }
 
-    // Find active verification token
-    // If challengeSessionId is provided, ensure token belongs to that specific session
-    // This prevents old tokens from being used with new challenge sessions
+    // Find the outstanding code for this user.
+    // If challengeSessionId is provided, the code must belong to that specific session, which
+    // prevents old codes from being used with new challenge sessions.
+    //
+    // SECURITY: the submitted code is deliberately NOT part of the lookup. Matching on it
+    // meant a wrong guess never found the token, so its attempt counter, the per-user limit
+    // and the challenge attempt limit were never reached and guessing was unlimited.
     const whereClause = {
       userId: user.id,
       type: 'email' as const,
-      code,
       usedAt: IsNull(),
       ...(challengeSessionId !== undefined && { challengeSessionId }), // Include if provided
     };
 
     const verificationToken = (await this.verificationTokenRepo.findOne({
       where: whereClause,
+      order: { createdAt: 'DESC' },
     })) as IVerificationToken | null;
 
     // ============================================================================
     // Security: Increment IP rate limit for invalid attempts only
-    // This prevents brute force attacks while allowing valid codes through
+    // Valid codes are not blocked by it; the per-code attempt limit below is what bounds guessing
     // ============================================================================
     const incrementIPRateLimit = async (): Promise<void> => {
       if (clientInfo.ipAddress) {
@@ -491,8 +511,8 @@ export class EmailVerificationService {
       }
     };
 
-    if (!verificationToken) {
-      // Invalid attempt - increment IP rate limit
+    // No outstanding code, or the code was sent to an address this account no longer has
+    if (!verificationToken || !isIssuedFor(verificationToken, user.email)) {
       await incrementIPRateLimit();
       throw new NAuthException(AuthErrorCode.VERIFICATION_CODE_INVALID, 'Invalid or expired verification code');
     }
@@ -507,12 +527,13 @@ export class EmailVerificationService {
       throw new NAuthException(AuthErrorCode.VERIFICATION_CODE_EXPIRED, 'Verification code has expired');
     }
 
-    // Check max attempts (configurable, default 3)
+    // ============================================================================
+    // Security: count this attempt against the code BEFORE comparing (configurable, default 3)
+    // The increment is atomic and conditional, so the limit holds under concurrent guesses.
+    // ============================================================================
     const maxAttempts = this.config.signup?.emailVerification?.maxAttempts ?? 3;
-    const maxAttemptsExceeded = verificationToken.maxAttemptsExceeded
-      ? verificationToken.maxAttemptsExceeded(maxAttempts)
-      : verificationToken.attempts >= maxAttempts;
-    if (maxAttemptsExceeded) {
+    const attemptReserved = await reserveAttempt(this.verificationTokenRepo, verificationToken.id, maxAttempts);
+    if (!attemptReserved) {
       // Token exceeded max attempts - increment IP rate limit
       await incrementIPRateLimit();
       throw new NAuthException(
@@ -520,10 +541,10 @@ export class EmailVerificationService {
         'Too many failed attempts. Request a new code.',
       );
     }
+    verificationToken.attempts += 1;
 
     // ============================================================================
     // Security: Rate limit verification attempts per user (for invalid attempts only)
-    // This prevents users from exhausting their own tokens through repeated attempts
     // Valid codes should not be blocked by user rate limits
     // ============================================================================
     const maxAttemptsPerUser = this.config.signup?.emailVerification?.maxAttemptsPerUser ?? 10;
@@ -545,17 +566,8 @@ export class EmailVerificationService {
       }
     };
 
-    // Increment attempts (even on success to prevent reuse)
-    verificationToken.attempts += 1;
-
-    // Invalid code - increment attempts and return false
-    if (verificationToken.code !== code) {
-      // Invalid code - increment both IP and user rate limits
-      await incrementIPRateLimit();
-      await incrementUserRateLimit();
-
-      await this.verificationTokenRepo.save(verificationToken);
-
+    // Invalid code - the attempt stays counted
+    if (!codesMatch(verificationToken.code, code)) {
       // ============================================================================
       // Audit: Record email verification failure
       // ============================================================================
@@ -580,7 +592,13 @@ export class EmailVerificationService {
         });
       }
 
-      throw new NAuthException(AuthErrorCode.VERIFICATION_CODE_INVALID, 'Invalid verification code');
+      // Invalid code - increment both IP and user rate limits
+      await incrementIPRateLimit();
+      await incrementUserRateLimit();
+
+      throw new NAuthException(AuthErrorCode.VERIFICATION_CODE_INVALID, 'Invalid verification code', {
+        attemptsRemaining: Math.max(0, maxAttempts - verificationToken.attempts),
+      });
     }
 
     // ============================================================================
@@ -603,9 +621,11 @@ export class EmailVerificationService {
     // Store initial verification status to detect changes
     const wasEmailVerified = Boolean(user.isEmailVerified);
 
-    // Mark token as used
-    verificationToken.usedAt = new Date();
-    await this.verificationTokenRepo.save(verificationToken);
+    // Mark token as used. Conditional on it still being unused, so one code cannot be
+    // redeemed by two requests at once.
+    if (!(await consumeToken(this.verificationTokenRepo, verificationToken.id))) {
+      throw new NAuthException(AuthErrorCode.VERIFICATION_CODE_INVALID, 'Invalid or expired verification code');
+    }
 
     // Update user - use internal id for database update
     // Only update if not already verified to avoid unnecessary DB write
@@ -616,6 +636,9 @@ export class EmailVerificationService {
         isActive: true,
       });
     }
+    // This request proved the email itself. A sign-in step that later finds the email proven
+    // must not mistake that for the account having been claimed by someone else.
+    noteEmailProvenInRequest(user.id as number);
 
     // ============================================================================
     // Audit: Record email verification success
@@ -775,6 +798,7 @@ export class EmailVerificationService {
         isActive: true,
       });
     }
+    noteEmailProvenInRequest(verificationToken.userId as number);
 
     // ============================================================================
     // Audit: Record email verification success (token-based)
@@ -906,7 +930,7 @@ export class EmailVerificationService {
       order: { createdAt: 'DESC' },
     })) as IVerificationToken | null;
 
-    if (lastToken) {
+    if (lastToken && isIssuedFor(lastToken, user.email)) {
       const secondsSinceLastSend = (Date.now() - lastToken.createdAt.getTime()) / 1000;
       if (secondsSinceLastSend < resendDelay) {
         const waitSeconds = Math.ceil(resendDelay - secondsSinceLastSend);

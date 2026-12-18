@@ -16,6 +16,8 @@ import { AuthErrorCode } from '../enums/error-codes.enum';
 import { IUser } from '../interfaces/entities.interface';
 import { ISocialAuthStateStore } from '../interfaces/social-auth-state-store.interface';
 import { ContextStorage } from '../utils/context-storage';
+import { AuthAuditEventType } from '../enums/auth-audit-event-type.enum';
+import * as accountClaim from './unverified-account-claim';
 import type { Repository } from 'typeorm';
 import type { BaseUser } from '../entities';
 
@@ -73,6 +75,7 @@ describe('BaseSocialAuthProviderService', () => {
     getUserById: (...args: unknown[]) => Promise<IUser | null>;
     getUserByEmail: (...args: unknown[]) => Promise<IUser | null>;
     createSocialUser: (...args: unknown[]) => Promise<IUser>;
+    withdrawIssuedCredentials: (...args: unknown[]) => Promise<void>;
   };
   let mockAuthService: jest.Mocked<AuthServiceMockShape>;
   let mockSocialAuthService: jest.Mocked<SocialAuthService>;
@@ -119,11 +122,14 @@ describe('BaseSocialAuthProviderService', () => {
       getUserById: jest.fn(),
       getUserByEmail: jest.fn(),
       createSocialUser: jest.fn(),
+      withdrawIssuedCredentials: jest.fn().mockResolvedValue(undefined),
     } as any;
 
     mockSocialAuthService = {
       findSocialAccountByProvider: jest.fn(),
       createOrUpdateSocialAccount: jest.fn(),
+      touchSocialAccount: jest.fn().mockResolvedValue(true),
+      isStillLinked: jest.fn().mockResolvedValue(true),
     } as any;
 
     mockJwtService = {
@@ -191,6 +197,7 @@ describe('BaseSocialAuthProviderService', () => {
       registerAfterSignup: jest.fn(),
       executePreSignup: jest.fn().mockResolvedValue(undefined),
       executePostSignup: jest.fn().mockResolvedValue(undefined),
+      executeUserProfileUpdated: jest.fn().mockResolvedValue(undefined),
     } as any;
 
     mockUser = {
@@ -575,8 +582,10 @@ describe('BaseSocialAuthProviderService', () => {
       (mockConfig.social as { google: { autoLink: boolean } }).google.autoLink = true;
       mockSocialAuthService.findSocialAccountByProvider.mockResolvedValue(null);
       // Compares case-sensitively, as a Postgres varchar does.
-      mockUserRepository.findOne.mockImplementation((async (options: { where: { email: string } }) =>
-        rows.find((row) => row.email === options.where.email) ?? null) as never);
+      mockUserRepository.findOne.mockImplementation(
+        (async (options: { where: { email: string } }) =>
+          rows.find((row) => row.email === options.where.email) ?? null) as never,
+      );
       mockUserRepository.create.mockImplementation(((data: object) => data) as never);
       mockUserRepository.save.mockImplementation((async (data: { email: string; isEmailVerified: boolean }) => {
         const saved = { ...data, id: rows.length + 1, sub: `sub-${rows.length + 1}` };
@@ -685,8 +694,324 @@ describe('BaseSocialAuthProviderService', () => {
   });
 
   // ============================================================================
+  // Auto-link security: an unproven account must not keep its old credentials
+  // ============================================================================
+  describe('auto-linking to an existing account', () => {
+    const removed = {
+      password: true,
+      phone: true,
+      sessions: 1,
+      mfaDevices: 1,
+      trustedDevices: 0,
+      socialAccounts: 0,
+      apiKeys: 0,
+    };
+    let claim: jest.SpyInstance;
+
+    const setUp = (local: Partial<IUser>, after: Partial<IUser> | null = null, providerVerified = true): void => {
+      const stored = { id: 1, sub: 'sub-1', email: 'user@example.com', ...local };
+      mockUserRepository.findOne.mockImplementation((async (options: { where: { id?: number } }) =>
+        options.where.id && after ? { ...stored, ...after } : stored) as never);
+      jest
+        .spyOn(service as unknown as { getOAuthProfile: () => Promise<OAuthUserProfile> }, 'getOAuthProfile')
+        .mockResolvedValue({
+          id: 'provider-id',
+          email: 'user@example.com',
+          firstName: null,
+          lastName: null,
+          picture: null,
+          verified: providerVerified,
+          raw: {},
+        });
+    };
+    const callback = (): Promise<unknown> => service.handleCallback({ code: 'code', state: 'valid-state' });
+
+    beforeEach(() => {
+      (mockConfig.social as { google: { autoLink: boolean } }).google.autoLink = true;
+      mockSocialAuthService.findSocialAccountByProvider.mockResolvedValue(null);
+      claim = jest.spyOn(accountClaim, 'claimUnverifiedAccount').mockResolvedValue(removed);
+    });
+
+    afterEach(() => {
+      claim.mockRestore();
+    });
+
+    it('removes old credentials when the local email was never verified', async () => {
+      const after = { isEmailVerified: true, phone: null, isPhoneVerified: false, mfaEnabled: false };
+      setUp({ isEmailVerified: false, phone: '+61400000666', isPhoneVerified: true, mfaEnabled: true }, after);
+
+      await callback();
+
+      expect(claim).toHaveBeenCalledTimes(1);
+      expect(mockSocialAuthService.createOrUpdateSocialAccount.mock.calls[0][0]).toBe(1);
+      expect(mockAuditService.recordEvent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          eventType: AuthAuditEventType.EMAIL_VERIFIED,
+          reason: 'unverified_account_claimed',
+          metadata: expect.objectContaining({ provider: 'google', removed }),
+        }),
+      );
+      expect(mockHookRegistry.executeUserProfileUpdated).toHaveBeenCalledWith(
+        expect.objectContaining({
+          user: expect.objectContaining({ phone: null, isEmailVerified: true }),
+          changedFields: [
+            { fieldName: 'isEmailVerified', oldValue: false, newValue: true },
+            { fieldName: 'phone', oldValue: '+61400000666', newValue: null },
+            { fieldName: 'isPhoneVerified', oldValue: true, newValue: false },
+            { fieldName: 'mfaEnabled', oldValue: true, newValue: false },
+          ],
+        }),
+      );
+    });
+
+    it('leaves an account with a verified email untouched', async () => {
+      setUp({ isEmailVerified: true, phone: '+61400000001' });
+
+      await callback();
+
+      expect(claim).not.toHaveBeenCalled();
+      expect(mockUserRepository.update).not.toHaveBeenCalled();
+      expect(mockSocialAuthService.createOrUpdateSocialAccount.mock.calls[0][0]).toBe(1);
+    });
+
+    it.each([true, false])(
+      'never links an email the provider did not verify (local email verified: %p)',
+      async (isEmailVerified) => {
+        setUp({ isEmailVerified }, null, false);
+
+        await expect(callback()).rejects.toMatchObject({ code: AuthErrorCode.EMAIL_EXISTS });
+
+        expect(claim).not.toHaveBeenCalled();
+        expect(mockSocialAuthService.createOrUpdateSocialAccount).not.toHaveBeenCalled();
+      },
+    );
+
+    it('signs in when a parallel login by the same owner claimed the account first', async () => {
+      claim.mockResolvedValue(null);
+      setUp({ isEmailVerified: false }, { isEmailVerified: true });
+
+      await callback();
+
+      expect(mockSocialAuthService.createOrUpdateSocialAccount.mock.calls[0][0]).toBe(1);
+      expect(mockHookRegistry.executeUserProfileUpdated).not.toHaveBeenCalled();
+    });
+
+    it('does not link when the email was moved off the account during the claim', async () => {
+      claim.mockResolvedValue(null);
+      setUp({ isEmailVerified: false }, { email: 'other@example.com', isEmailVerified: true });
+
+      await expect(callback()).rejects.toMatchObject({ code: AuthErrorCode.EMAIL_EXISTS });
+
+      expect(mockSocialAuthService.createOrUpdateSocialAccount).not.toHaveBeenCalled();
+    });
+  });
+
+  // ============================================================================
   // MFA grace period: signup vs returning login
   // ============================================================================
+
+  describe('a sign-in through an existing link that is overtaken by a change to the account', () => {
+    // The account is claimed by the owner of its email (or the link is removed) after this
+    // sign-in found the link and before it finished.
+    const profile: OAuthUserProfile = {
+      id: 'provider-id',
+      email: 'user@example.com',
+      firstName: null,
+      lastName: null,
+      picture: null,
+      verified: false,
+      raw: { sub: 'provider-id' },
+    };
+    const signIn = (): Promise<unknown> => {
+      const user = { id: 1, sub: 'sub-1', email: 'user@example.com', isEmailVerified: false } as IUser;
+      mockSocialAuthService.findSocialAccountByProvider.mockResolvedValue({ id: 9, user } as never);
+      jest
+        .spyOn(service as unknown as { getOAuthProfile: () => Promise<OAuthUserProfile> }, 'getOAuthProfile')
+        .mockResolvedValue(profile);
+      return service.handleCallback({ code: 'code', state: 'valid-state' });
+    };
+
+    beforeEach(() => {
+      mockUserRepository.update.mockResolvedValue({ affected: 1 } as never);
+    });
+
+    it('refreshes the link it came in through and never creates one', async () => {
+      await signIn();
+
+      expect(mockSocialAuthService.touchSocialAccount).toHaveBeenCalledWith(
+        1,
+        'google',
+        'provider-id',
+        'user@example.com',
+        profile.raw,
+      );
+      expect(mockSocialAuthService.createOrUpdateSocialAccount).not.toHaveBeenCalled();
+    });
+
+    it('stops, without issuing anything, when the link has gone by the time it is refreshed', async () => {
+      mockSocialAuthService.touchSocialAccount.mockResolvedValue(false);
+
+      await expect(signIn()).rejects.toMatchObject({ code: AuthErrorCode.EMAIL_EXISTS });
+
+      expect(mockSocialAuthService.createOrUpdateSocialAccount).not.toHaveBeenCalled();
+      expect(mockChallengeHelper.determineAuthResponse).not.toHaveBeenCalled();
+    });
+
+    it('checks the link again after the session exists, and withdraws the session if it has gone', async () => {
+      mockSocialAuthService.isStillLinked.mockResolvedValue(false);
+
+      await expect(signIn()).rejects.toMatchObject({ code: AuthErrorCode.EMAIL_EXISTS });
+
+      expect(mockSocialAuthService.isStillLinked).toHaveBeenCalledWith(1, 'google', 'provider-id');
+      expect(mockChallengeHelper.determineAuthResponse.mock.invocationCallOrder[0]).toBeLessThan(
+        mockSocialAuthService.isStillLinked.mock.invocationCallOrder[0],
+      );
+      expect(mockAuthService.withdrawIssuedCredentials).toHaveBeenCalledWith(
+        expect.objectContaining({ accessToken: expect.any(String) }),
+        'Account changed during sign-in',
+      );
+    });
+
+    it('signs in normally when nothing changed', async () => {
+      const response = (await signIn()) as { accessToken?: string };
+
+      expect(response.accessToken).toBeDefined();
+      expect(mockAuthService.withdrawIssuedCredentials).not.toHaveBeenCalled();
+    });
+
+    it('does not run the check for a brand new user, whose link this sign-in creates itself', async () => {
+      mockSocialAuthService.findSocialAccountByProvider.mockResolvedValue(null);
+      mockUserRepository.findOne.mockResolvedValue(null);
+      mockUserRepository.create.mockReturnValue(mockUser as never);
+      mockUserRepository.save.mockResolvedValue(mockUser as never);
+      jest
+        .spyOn(service as unknown as { getOAuthProfile: () => Promise<OAuthUserProfile> }, 'getOAuthProfile')
+        .mockResolvedValue({ ...profile, verified: true });
+
+      await ContextStorage.run(async () => {
+        await service.handleCallback({ code: 'code', state: 'valid-state' });
+      });
+
+      expect(mockSocialAuthService.createOrUpdateSocialAccount).toHaveBeenCalled();
+      expect(mockSocialAuthService.touchSocialAccount).not.toHaveBeenCalled();
+      expect(mockSocialAuthService.isStillLinked).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('a returning linked user whose email is still unverified', () => {
+    const linked = (
+      local: Partial<IUser>,
+      profile: Partial<OAuthUserProfile>,
+    ): { user: IUser; callback: () => Promise<unknown> } => {
+      const user = { id: 1, sub: 'sub-1', email: 'user@example.com', isEmailVerified: false, ...local } as IUser;
+      mockSocialAuthService.findSocialAccountByProvider.mockResolvedValue({ user } as never);
+      jest
+        .spyOn(service as unknown as { getOAuthProfile: () => Promise<OAuthUserProfile> }, 'getOAuthProfile')
+        .mockResolvedValue({
+          id: 'provider-id',
+          email: 'user@example.com',
+          firstName: null,
+          lastName: null,
+          picture: null,
+          verified: true,
+          raw: {},
+          ...profile,
+        });
+      return { user, callback: () => service.handleCallback({ code: 'code', state: 'valid-state' }) };
+    };
+
+    beforeEach(() => {
+      mockUserRepository.update.mockResolvedValue({ affected: 1 } as never);
+    });
+
+    it('is marked verified when the provider now vouches for the same address', async () => {
+      const { callback } = linked({}, { email: 'User@Example.com', verified: true });
+
+      await callback();
+
+      // Only the flag, and only while the address is still this one and unverified
+      expect(mockUserRepository.update).toHaveBeenCalledWith(
+        { id: 1, email: 'user@example.com', isEmailVerified: false },
+        { isEmailVerified: true },
+      );
+      expect(mockAuditService.recordEvent).toHaveBeenCalledWith(
+        expect.objectContaining({ eventType: AuthAuditEventType.EMAIL_VERIFIED, authMethod: 'google' }),
+      );
+      expect(mockHookRegistry.executeUserProfileUpdated).toHaveBeenCalledWith(
+        expect.objectContaining({
+          changedFields: [{ fieldName: 'isEmailVerified', oldValue: false, newValue: true }],
+        }),
+      );
+      // The response is built from the verified account, so no code is asked
+      expect(mockChallengeHelper.determineAuthResponse).toHaveBeenCalledWith(
+        expect.objectContaining({ user: expect.objectContaining({ isEmailVerified: true }) }),
+      );
+    });
+
+    it('stays unverified when the provider still does not vouch for the address', async () => {
+      const { callback } = linked({}, { verified: false });
+
+      await callback();
+
+      expect(mockUserRepository.update).not.toHaveBeenCalledWith(expect.anything(), { isEmailVerified: true });
+      expect(mockChallengeHelper.determineAuthResponse).toHaveBeenCalledWith(
+        expect.objectContaining({ user: expect.objectContaining({ isEmailVerified: false }) }),
+      );
+    });
+
+    it('stays unverified when the provider vouches for a different address than the account has', async () => {
+      // e.g. the account was moved to another address after it was linked
+      const { callback } = linked({ email: 'victim@example.com' }, { email: 'user@example.com', verified: true });
+
+      await callback();
+
+      expect(mockUserRepository.update).not.toHaveBeenCalledWith(expect.anything(), { isEmailVerified: true });
+    });
+
+    it('stays unverified in the response when the address changed between the read and the update', async () => {
+      mockUserRepository.update.mockResolvedValue({ affected: 0 } as never);
+      const { callback } = linked({}, { verified: true });
+
+      await callback();
+
+      expect(mockChallengeHelper.determineAuthResponse).toHaveBeenCalledWith(
+        expect.objectContaining({ user: expect.objectContaining({ isEmailVerified: false }) }),
+      );
+      expect(mockHookRegistry.executeUserProfileUpdated).not.toHaveBeenCalled();
+    });
+
+    it('leaves an already verified account alone', async () => {
+      const { callback } = linked({ isEmailVerified: true }, { verified: true });
+
+      await callback();
+
+      expect(mockUserRepository.update).not.toHaveBeenCalledWith(expect.anything(), { isEmailVerified: true });
+    });
+  });
+
+  describe('verifyToken: limits on the verification email reach the caller as they are', () => {
+    it.each([AuthErrorCode.RATE_LIMIT_EMAIL, AuthErrorCode.RATE_LIMIT_RESEND])('rethrows %s', async (code) => {
+      jest
+        .spyOn(service as unknown as { verifyNativeToken: () => Promise<OAuthUserProfile> }, 'verifyNativeToken')
+        .mockResolvedValue({
+          id: 'provider-id',
+          email: 'user@example.com',
+          firstName: null,
+          lastName: null,
+          picture: null,
+          verified: false,
+          raw: {},
+        });
+      mockSocialAuthService.findSocialAccountByProvider.mockResolvedValue({
+        user: { id: 1, sub: 'sub-1', email: 'user@example.com', isEmailVerified: false },
+      } as never);
+      mockChallengeHelper.determineAuthResponse.mockRejectedValue(new NAuthException(code, 'wait'));
+
+      await expect(service.verifyToken({ provider: 'google', idToken: 'id-token' } as never)).rejects.toMatchObject({
+        code,
+      });
+    });
+  });
 
   describe('MFA grace period signup detection', () => {
     /**

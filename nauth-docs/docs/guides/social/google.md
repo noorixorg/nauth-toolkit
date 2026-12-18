@@ -208,7 +208,7 @@ The backend exchanges the code for a Google access token, fetches the user profi
 }
 ```
 
-If MFA is configured, the exchange may return a challenge instead:
+The exchange may return a challenge instead (MFA, phone or email verification):
 
 ```json
 {

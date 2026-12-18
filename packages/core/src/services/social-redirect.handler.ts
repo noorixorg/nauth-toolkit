@@ -57,6 +57,21 @@ export class SocialRedirectHandler {
   ) {
     this.csrfService = new CsrfService(config);
     this.exchangeTtlSeconds = exchangeTtlSeconds;
+
+    // With absolute returnTo URLs allowed and no allowlist, the login redirect goes to whatever
+    // origin a link names, carrying the one-time exchange token that mints a session. Warn at
+    // startup rather than change what a running deployment accepts.
+    const redirect = config.social?.redirect;
+    if (
+      redirect?.allowAbsoluteReturnTo &&
+      !(redirect.allowedReturnToOrigins && redirect.allowedReturnToOrigins.length > 0)
+    ) {
+      this.logger?.warn?.(
+        '[SocialRedirectHandler] social.redirect.allowAbsoluteReturnTo is enabled without allowedReturnToOrigins. ' +
+          'Any site can then receive the exchange token of a user it sends through social login. ' +
+          'Set social.redirect.allowedReturnToOrigins to the origins you redirect to.',
+      );
+    }
   }
 
   /**
@@ -208,7 +223,9 @@ export class SocialRedirectHandler {
     if (effective === 'cookies' && typeof authResponse.accessToken === 'string' && authResponse.accessToken) {
       const cookies: SocialRedirectCookie[] = [];
       cookies.push(...this.buildAuthCookies(authResponse));
-      cookies.push(this.buildCsrfCookie());
+      if (this.csrfService.isEnabled()) {
+        cookies.push(this.buildCsrfCookie());
+      }
       this.applyCookiesToResponse(cookies);
       return {
         url: this.appendQuery(frontendUrl, { appState: ctx?.appState }),

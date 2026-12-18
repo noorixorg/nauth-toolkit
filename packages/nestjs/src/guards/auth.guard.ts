@@ -151,6 +151,8 @@ export class AuthGuard implements CanActivate {
     if (store) {
       await ContextStorage.enterStore(store, async () => {
         ContextStorage.set('CURRENT_USER', user);
+        // Lets a credential write confirm this key is still active when the write lands.
+        ContextStorage.set('CURRENT_API_KEY', result.keyId);
         const clientInfo = ContextStorage.get<IClientInfo>('CLIENT_INFO');
         if (clientInfo) {
           if (typeof user.id === 'number' && user.id > 0) {

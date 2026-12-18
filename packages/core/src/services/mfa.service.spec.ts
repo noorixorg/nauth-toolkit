@@ -16,6 +16,7 @@ import { ClientInfoService } from './client-info.service';
 import { SetMFAExemptionDTO } from '../dto';
 import { ContextStorage } from '../utils/context-storage';
 import { SetupMFADTO } from '../dto/setup-mfa.dto';
+import { MemoryStorageAdapter } from '../storage/memory-storage.adapter';
 
 /**
  * MFA Service Unit Tests
@@ -25,6 +26,8 @@ import { SetupMFADTO } from '../dto/setup-mfa.dto';
  *
  * Platform-agnostic: Uses direct instantiation, no NestJS dependencies.
  */
+const OTHER_SUB = 'b32c765d-3857-4279-bdff-d286194b76de';
+
 describe('MFAService', () => {
   let service: MFAService;
   let mockMfaDeviceRepository: jest.Mocked<Repository<BaseMFADevice>>;
@@ -561,6 +564,134 @@ describe('MFAService', () => {
       await service.verifyCode({ sub: mockUser.sub!, methodName: 'totp', code: '123456', deviceId: 1 });
 
       expect(mockProvider1.verify).toHaveBeenCalledWith('123456', 1);
+    });
+
+    describe('limit on failed verifications per user, across sign-ins', () => {
+      // A challenge allows a few guesses, but every sign-in starts a new challenge. Without a
+      // count that spans them, a six-digit code can be guessed by signing in over and over.
+      const build = (mfa: Record<string, unknown> = {}): MFAService => {
+        const limited = new MFAService(
+          mockMfaDeviceRepository,
+          mockUserRepository,
+          mockChallengeService,
+          { ...mockConfig, mfa: { ...mockConfig.mfa, ...mfa } } as NAuthConfig,
+          mockLogger,
+          mockAuditService,
+          mockClientInfoService,
+          undefined,
+          undefined,
+          new MemoryStorageAdapter(),
+        );
+        limited.registerProvider({ ...mockProvider1, verifyBackupCode: backupVerify } as any);
+        return limited;
+      };
+      const backupVerify = jest.fn();
+      const attempt = (svc: MFAService, code = '000000'): Promise<unknown> =>
+        svc.verifyCode({ sub: mockUser.sub!, methodName: 'totp', code }).catch((error: unknown) => error);
+
+      beforeEach(() => {
+        backupVerify.mockReset();
+      });
+
+      it('refuses further verification once the limit is used up, even with the right code', async () => {
+        const svc = build({ maxAttemptsPerUser: 3 });
+        mockProvider1.verify.mockResolvedValue(false);
+        for (let i = 0; i < 3; i++) {
+          expect(await attempt(svc)).toEqual({ valid: false });
+        }
+
+        mockProvider1.verify.mockResolvedValue(true);
+        const refused = (await attempt(svc, '123456')) as NAuthException;
+
+        expect(refused).toBeInstanceOf(NAuthException);
+        expect(refused.code).toBe(AuthErrorCode.VERIFICATION_TOO_MANY_ATTEMPTS);
+        expect((refused.details as { retryAfter: number }).retryAfter).toBeGreaterThan(0);
+        // The right code was never looked at
+        expect(mockProvider1.verify).toHaveBeenCalledTimes(3);
+      });
+
+      it('defaults to ten attempts', async () => {
+        const svc = build();
+        mockProvider1.verify.mockResolvedValue(false);
+        for (let i = 0; i < 10; i++) {
+          expect(await attempt(svc)).toEqual({ valid: false });
+        }
+
+        expect(((await attempt(svc)) as NAuthException).code).toBe(AuthErrorCode.VERIFICATION_TOO_MANY_ATTEMPTS);
+      });
+
+      it('counts a code the provider rejects by throwing, as SMS and email codes do', async () => {
+        const svc = build({ maxAttemptsPerUser: 2 });
+        mockProvider1.verify.mockRejectedValue(new NAuthException(AuthErrorCode.VERIFICATION_CODE_INVALID, 'bad'));
+        await attempt(svc);
+        await attempt(svc);
+
+        expect(((await attempt(svc)) as NAuthException).code).toBe(AuthErrorCode.VERIFICATION_TOO_MANY_ATTEMPTS);
+        expect(mockProvider1.verify).toHaveBeenCalledTimes(2);
+      });
+
+      it('never checks more codes than the limit when requests arrive together', async () => {
+        const svc = build({ maxAttemptsPerUser: 3 });
+        mockProvider1.verify.mockResolvedValue(false);
+
+        const results = await Promise.all(Array.from({ length: 25 }, () => attempt(svc)));
+
+        expect(mockProvider1.verify).toHaveBeenCalledTimes(3);
+        expect(results.filter((r) => r instanceof NAuthException)).toHaveLength(22);
+      });
+
+      it('starts again from zero after a code is accepted', async () => {
+        const svc = build({ maxAttemptsPerUser: 3 });
+        mockProvider1.verify.mockResolvedValue(false);
+        await attempt(svc);
+        await attempt(svc);
+
+        mockProvider1.verify.mockResolvedValue(true);
+        expect(await attempt(svc, '123456')).toEqual({ valid: true });
+
+        mockProvider1.verify.mockResolvedValue(false);
+        for (let i = 0; i < 3; i++) {
+          expect(await attempt(svc)).toEqual({ valid: false });
+        }
+      });
+
+      it('counts backup codes against the same limit', async () => {
+        const svc = build({ maxAttemptsPerUser: 2 });
+        backupVerify.mockResolvedValue(false);
+        const backup = (): Promise<unknown> =>
+          svc
+            .verifyCode({ sub: mockUser.sub!, methodName: MFAMethod.BACKUP, code: 'ABC12345' })
+            .catch((error: unknown) => error);
+        await backup();
+        await backup();
+
+        expect(((await backup()) as NAuthException).code).toBe(AuthErrorCode.VERIFICATION_TOO_MANY_ATTEMPTS);
+        expect(((await attempt(svc)) as NAuthException).code).toBe(AuthErrorCode.VERIFICATION_TOO_MANY_ATTEMPTS);
+        expect(backupVerify).toHaveBeenCalledTimes(2);
+      });
+
+      it("keeps one user from using up another user's attempts", async () => {
+        const svc = build({ maxAttemptsPerUser: 1 });
+        mockProvider1.verify.mockResolvedValue(false);
+        await attempt(svc);
+        expect(((await attempt(svc)) as NAuthException).code).toBe(AuthErrorCode.VERIFICATION_TOO_MANY_ATTEMPTS);
+
+        mockUserRepository.findOne = jest.fn().mockResolvedValue({ ...mockUser, id: 2, sub: OTHER_SUB });
+        const other = await svc
+          .verifyCode({ sub: OTHER_SUB, methodName: 'totp', code: '000000' })
+          .catch((error: unknown) => error);
+
+        expect(other).toEqual({ valid: false });
+      });
+
+      it('is off when maxAttemptsPerUser is 0', async () => {
+        const svc = build({ maxAttemptsPerUser: 0 });
+        mockProvider1.verify.mockResolvedValue(false);
+
+        for (let i = 0; i < 25; i++) {
+          expect(await attempt(svc)).toEqual({ valid: false });
+        }
+      });
     });
   });
 

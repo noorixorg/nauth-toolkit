@@ -42,7 +42,7 @@ import { AdminSignupSocialDTO } from '@nauth-toolkit/core';
 
 | Property | Type | Required | Description |
 | -------- | ---- | -------- | ----------- |
-| `email` | `string` | Yes | User email address. Valid email format, max 255 chars. Trimmed and lowercased. Automatically verified for social imports (like normal social signup). |
+| `email` | `string` | Yes | User email address. Valid email format, max 255 chars. Trimmed and lowercased. Automatically verified for social imports (as for a social signup with a provider-verified email). |
 | `firstName` | `string` | No | First name. 1-100 chars. Trimmed. |
 | `isPhoneVerified` | `boolean` | No | Bypass phone verification. Default: false. |
 | `lastName` | `string` | No | Last name. 1-100 chars. Trimmed. |
@@ -73,7 +73,7 @@ import { AdminSignupSocialDTO } from '@nauth-toolkit/core';
 ```
 
 :::note[Email Verification]
-Email is automatically verified for all social imports (like normal social signup). The `isEmailVerified` field is not required and is not part of the DTO.
+Email is automatically verified for all social imports (as for a social signup with a provider-verified email). The `isEmailVerified` field is not required and is not part of the DTO.
 :::
 
 ## Response

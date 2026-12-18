@@ -57,6 +57,36 @@ describe('SocialRedirectHandler', () => {
     handler = new SocialRedirectHandler(mockConfig, mockProviderRegistry, mockStateStore, mockStorage, undefined, 60);
   });
 
+  describe('startup warning for an open returnTo', () => {
+    const build = (redirect: Record<string, unknown>): jest.Mock => {
+      const warn = jest.fn();
+      const config = {
+        ...mockConfig,
+        social: { ...mockConfig.social, redirect: { ...mockConfig.social?.redirect, ...redirect } },
+      } as NAuthConfig;
+      new SocialRedirectHandler(config, mockProviderRegistry, mockStateStore, mockStorage, { warn } as never, 60);
+      return warn;
+    };
+
+    it('warns when absolute returnTo URLs are allowed without an origin allowlist', () => {
+      const warn = build({ allowAbsoluteReturnTo: true, allowedReturnToOrigins: [] });
+
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('allowedReturnToOrigins'));
+    });
+
+    it('does not warn when an allowlist is set', () => {
+      const warn = build({ allowAbsoluteReturnTo: true, allowedReturnToOrigins: ['https://app.example.com'] });
+
+      expect(warn).not.toHaveBeenCalled();
+    });
+
+    it('does not warn when only relative returnTo paths are allowed', () => {
+      const warn = build({ allowAbsoluteReturnTo: false });
+
+      expect(warn).not.toHaveBeenCalled();
+    });
+  });
+
   describe('start', () => {
     it('returns url and stores context with delivery and deviceToken from ContextStorage', async () => {
       mockProviderRegistry.getProvider = jest.fn().mockReturnValue({

@@ -61,14 +61,22 @@ describe('ApiKeyService', () => {
       findOne: jest.fn((opts) => {
         const where = (opts as unknown as { where?: { sub?: string; id?: number } })?.where ?? {};
         if (where.sub) return Promise.resolve({ id: 1 } as unknown as BaseUser);
-        if (where.id) return Promise.resolve({ id: 1, sub: '550e8400-e29b-41d4-a716-446655440000', isActive: true } as unknown as BaseUser);
+        if (where.id)
+          return Promise.resolve({
+            id: 1,
+            sub: '550e8400-e29b-41d4-a716-446655440000',
+            isActive: true,
+          } as unknown as BaseUser);
         return Promise.resolve(null);
       }),
     } as unknown as jest.Mocked<Repository<BaseUser>>;
 
-    mockLogger = { log: jest.fn(), error: jest.fn(), warn: jest.fn(), debug: jest.fn() } as unknown as jest.Mocked<
-      NAuthLogger
-    >;
+    mockLogger = {
+      log: jest.fn(),
+      error: jest.fn(),
+      warn: jest.fn(),
+      debug: jest.fn(),
+    } as unknown as jest.Mocked<NAuthLogger>;
 
     service = build(baseConfig);
   });
@@ -187,6 +195,48 @@ describe('ApiKeyService', () => {
       await expect(service.validateKey(key, '1.2.3.4')).rejects.toMatchObject({ code: AuthErrorCode.API_KEY_INVALID });
     });
 
+    describe('owner account state', () => {
+      /** Make the owner lookup return the given account state. */
+      const ownerIs = (state: Record<string, unknown>): void => {
+        mockUserRepo.findOne.mockResolvedValue({ id: 1, sub: VALID_SUB, isActive: true, ...state } as never);
+      };
+
+      it('rejects a key whose owner was disabled by an administrator (permanent lock)', async () => {
+        const key = await createAndWire();
+        // disableUser sets isLocked with no lockedUntil; it does not touch isActive
+        ownerIs({ isLocked: true, lockedUntil: null });
+
+        await expect(service.validateKey(key, '1.2.3.4')).rejects.toMatchObject({
+          code: AuthErrorCode.API_KEY_INVALID,
+        });
+      });
+
+      it('rejects a key whose owner is under a lock that has not expired yet', async () => {
+        const key = await createAndWire();
+        ownerIs({ isLocked: true, lockedUntil: new Date(Date.now() + 60_000) });
+
+        await expect(service.validateKey(key, '1.2.3.4')).rejects.toMatchObject({
+          code: AuthErrorCode.API_KEY_INVALID,
+        });
+      });
+
+      it('accepts a key whose owner had a temporary lock that has expired', async () => {
+        const key = await createAndWire();
+        ownerIs({ isLocked: true, lockedUntil: new Date(Date.now() - 60_000) });
+
+        await expect(service.validateKey(key, '1.2.3.4')).resolves.toMatchObject({ sub: VALID_SUB });
+      });
+
+      it('rejects a key whose owner is inactive', async () => {
+        const key = await createAndWire();
+        ownerIs({ isActive: false });
+
+        await expect(service.validateKey(key, '1.2.3.4')).rejects.toMatchObject({
+          code: AuthErrorCode.API_KEY_INVALID,
+        });
+      });
+    });
+
     it('enforces the IP allowlist', async () => {
       const key = await createAndWire(undefined, ['10.0.0.0/8']);
       await expect(service.validateKey(key, '10.1.2.3')).resolves.toMatchObject({ sub: VALID_SUB });
@@ -199,7 +249,13 @@ describe('ApiKeyService', () => {
   describe('listKeys / updateKey', () => {
     it('listKeys returns a response DTO wrapping the array', async () => {
       mockApiKeyRepo.find.mockResolvedValue([
-        Object.assign(new BaseApiKey(), { keyId: 'k', isActive: true, createdByAdmin: false, usageCount: 0, createdAt: new Date() }),
+        Object.assign(new BaseApiKey(), {
+          keyId: 'k',
+          isActive: true,
+          createdByAdmin: false,
+          usageCount: 0,
+          createdAt: new Date(),
+        }),
       ]);
       const res = await asUser(() => service.listKeys());
       expect(Array.isArray(res.apiKeys)).toBe(true);
@@ -216,9 +272,34 @@ describe('ApiKeyService', () => {
         usageCount: 0,
         createdAt: new Date(),
       });
-      mockApiKeyRepo.findOne.mockResolvedValue(entity);
+      mockApiKeyRepo.findOne
+        .mockResolvedValueOnce(entity)
+        .mockResolvedValueOnce(Object.assign(new BaseApiKey(), entity, { allowedIps: ['203.0.113.5'] }));
       const res = await asUser(() => service.updateKey({ keyId: VALID_KEY_ID, allowedIps: ['203.0.113.5'] }));
       expect(res.allowedIps).toEqual(['203.0.113.5']);
+      expect(mockApiKeyRepo.update).toHaveBeenCalledWith({ id: 1 }, { allowedIps: ['203.0.113.5'] });
+    });
+
+    it('updateKey writes only what changed, so it cannot re-activate a key revoked in the meantime', async () => {
+      // The row was active when it was read and has been revoked by the time it is written.
+      // Saving the copy that was read would write `isActive: true` straight back.
+      const readWhileActive = Object.assign(new BaseApiKey(), {
+        id: 1,
+        keyId: VALID_KEY_ID,
+        userId: 1,
+        isActive: true,
+        createdByAdmin: false,
+        usageCount: 0,
+        createdAt: new Date(),
+      });
+      const revokedSince = Object.assign(new BaseApiKey(), readWhileActive, { isActive: false, name: 'renamed' });
+      mockApiKeyRepo.findOne.mockResolvedValueOnce(readWhileActive).mockResolvedValueOnce(revokedSince);
+
+      const res = await asUser(() => service.updateKey({ keyId: VALID_KEY_ID, name: 'renamed' }));
+
+      expect(mockApiKeyRepo.save).not.toHaveBeenCalled();
+      expect(mockApiKeyRepo.update).toHaveBeenCalledWith({ id: 1 }, { name: 'renamed' });
+      expect(res.isActive).toBe(false);
     });
 
     it('updateKey throws API_KEY_NOT_FOUND when missing', async () => {

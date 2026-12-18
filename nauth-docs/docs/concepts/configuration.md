@@ -244,7 +244,8 @@ jwt: {
 | `refreshToken.secret`         | **REQUIRED.** Secret for signing refresh tokens. Should be different from access token secret. Minimum 32 characters (256 bits).                                                                                 | N/A     | 256-bit random string from secure config     |
 | `refreshToken.expiresIn`      | **REQUIRED.** How long refresh tokens are valid. Longer-lived for better UX (users stay logged in). Format: 7d, 30d, or seconds.                                                                                 | N/A     | 7d to 30d                                    |
 | `refreshToken.rotation`       | **Deprecated.** Token rotation is always enabled and cannot be disabled. A new refresh token is issued on every use regardless of this flag. Accepted for backward compatibility but ignored at runtime.         | N/A     | Omit (always on)                             |
-| `refreshToken.reuseDetection` | Detect when an old refresh token is reused (sign of theft). When detected, invalidates entire token family and forces re-authentication.                                                                         | false   | true                                         |
+| `refreshToken.reuseDetection` | Detect when a refresh token that was already exchanged is presented again after `rotationGracePeriod` (a sign of theft). When detected, the session is revoked and the user must sign in again. Without it the old token is refused but the session stays. | false   | true                                         |
+| `refreshToken.rotationGracePeriod` | Seconds a refresh token stays exchangeable after it was rotated out. Within this period it returns the same new tokens as the first exchange, which covers two tabs refreshing at once and a retry after a lost response. After it the old token is refused. `0` disables the grace period. | 30      | 30                                           |
 
 **When to use RS256 vs HS256:**
 
@@ -822,6 +823,7 @@ Uses IP addresses instead of user identifiers. This prevents attackers from lock
 
 | Option                   | Description                                                                         | Default          | Recommended                     |
 | ------------------------ | ----------------------------------------------------------------------------------- | ---------------- | ------------------------------- |
+| `enabled`                | Set `false` to turn CSRF protection off.                                            | true             | true                            |
 | `cookieName`             | Name of the CSRF token cookie.                                                      | nauth_csrf_token | nauth_csrf_token                |
 | `headerName`             | HTTP header name where frontend sends CSRF token.                                   | x-csrf-token     | x-csrf-token                    |
 | `tokenLength`            | Length of CSRF token in bytes. Longer = more secure.                                | 32               | 32 (256 bits)                   |
@@ -832,8 +834,10 @@ Uses IP addresses instead of user identifiers. This prevents attackers from lock
 
 **When is CSRF protection needed?**
 
-- **Required** when using `tokenDelivery.method = 'cookies'` or `'hybrid'`
+- **Required** when using `tokenDelivery.method = 'cookies'` or `'hybrid'`. It is on by default there, with the defaults above, even without a `csrf` block.
 - **Not needed** when using `tokenDelivery.method = 'json'` (Bearer tokens are CSRF-safe)
+
+The frontend must be able to read the CSRF cookie to send it back in the header. In NestJS, when `csrf.cookieOptions` is omitted, the cookie takes `secure`, `sameSite` and `domain` from `tokenDelivery.cookieOptions` so it reaches the same frontend as the auth cookies. A frontend on a different site from the API cannot read the API's cookies at all: set `csrf: { enabled: false }` there and rely on `SameSite` cookies with a strict CORS allowlist.
 
 ## Token Delivery {/* #token-delivery */}
 Control how tokens are delivered to clients.
@@ -1147,6 +1151,9 @@ mfa: {
   rememberDeviceDays: 30,
   bypassMFAForTrustedDevices: true,
 
+  maxAttemptsPerUser: 10,          // Failed MFA verifications per user, across sign-ins (0 = no limit)
+  attemptWindow: 3600,             // Seconds over which they are counted
+
   backup: {
     enabled: true,
     codeCount: 10,
@@ -1154,6 +1161,15 @@ mfa: {
   },
 },
 ```
+
+### Verification attempts
+
+A sign-in challenge allows `challenge.maxAttempts` wrong codes, but every new sign-in starts a new challenge. These options cap wrong codes per user across all of them, so a password alone is not enough to keep guessing an authenticator code.
+
+| Option | Description | Default |
+| --- | --- | --- |
+| `maxAttemptsPerUser` | Failed MFA verifications a user may make within `attemptWindow`. After that every verification is refused with `VERIFY_TOO_MANY_ATTEMPTS`, a correct code included, until the window ends. An accepted code clears the count. `0` turns the limit off. | `10` |
+| `attemptWindow` | Seconds over which failures are counted, starting at the first one. | `3600` |
 
 ### Grace period
 

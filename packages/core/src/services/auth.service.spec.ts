@@ -286,8 +286,11 @@ describe('AuthService', () => {
       findOne: jest.fn(),
       save: jest.fn(),
       create: jest.fn(),
-      update: jest.fn(),
+      update: jest.fn().mockResolvedValue({ affected: 1 }),
       createQueryBuilder: jest.fn(createMockQueryBuilder),
+      // login() re-reads the user under a lock after issuing a session or challenge, to confirm
+      // the verified password is still current. A row back means it is.
+      manager: { transaction: jest.fn().mockResolvedValue({ id: 1 }) },
     } as any;
 
     mockLoginAttemptRepository = {
@@ -330,6 +333,9 @@ describe('AuthService', () => {
       revokeAllUserSessions: jest.fn(),
       countUserSessions: jest.fn().mockResolvedValue(0),
       markRefreshTokenAsUsed: jest.fn(),
+      // What a refresh token was rotated into, kept for the grace period
+      rememberRotation: jest.fn().mockResolvedValue(undefined),
+      findRotationResult: jest.fn().mockResolvedValue(null),
       isRefreshTokenUsed: jest.fn().mockResolvedValue(false),
       acquireRefreshLock: jest.fn().mockResolvedValue(true),
       releaseRefreshLock: jest.fn(),
@@ -1221,6 +1227,72 @@ describe('AuthService', () => {
         expect(mockAccountLockoutStorage.resetFailedAttempts).toHaveBeenCalled();
       });
 
+      describe('when the password changes while the login is in flight', () => {
+        // The locked re-read finds no row with the verified hash: a reset, a password change
+        // or an account claim committed after the user was read and before the login finished.
+        const passwordNoLongerCurrent = (): void => {
+          (mockUserRepository as any).manager.transaction.mockResolvedValue(null);
+        };
+
+        it('re-reads the user under a shared lock, matching on the hash it verified', async () => {
+          const lockedFindOne = jest.fn().mockResolvedValue({ id: mockUser.id });
+          (mockUserRepository as any).manager.transaction.mockImplementation(async (work: any) =>
+            work({ getRepository: () => ({ findOne: lockedFindOne }) }),
+          );
+
+          await service.login(loginDto);
+
+          expect(lockedFindOne).toHaveBeenCalledWith({
+            where: { id: mockUser.id, passwordHash: mockUser.passwordHash },
+            select: { id: true },
+            loadEagerRelations: false,
+            lock: { mode: 'pessimistic_read' },
+          });
+        });
+
+        it('refuses the login and revokes the session it had just created', async () => {
+          passwordNoLongerCurrent();
+          mockChallengeHelper.determineAuthResponse.mockResolvedValue({
+            accessToken: 'stale-access-token',
+            refreshToken: 'stale-refresh-token',
+          } as any);
+          mockJwtService.decodeToken.mockReturnValue({ sessionId: '77' } as any);
+
+          await expect(service.login(loginDto)).rejects.toMatchObject({ code: AuthErrorCode.INVALID_CREDENTIALS });
+
+          expect(mockJwtService.decodeToken).toHaveBeenCalledWith('stale-access-token');
+          expect(mockSessionService.revokeSession).toHaveBeenCalledWith('77', expect.any(String));
+          // Nothing is recorded as a successful login
+          expect(mockUserRepository.update).not.toHaveBeenCalledWith(
+            mockUser.id,
+            expect.objectContaining({ lastLoginAt: expect.any(Date) }),
+          );
+        });
+
+        it('refuses the login and discards the challenge it had just created', async () => {
+          passwordNoLongerCurrent();
+          (mockChallengeService as any).discardSession = jest.fn().mockResolvedValue(true);
+          mockChallengeHelper.determineAuthResponse.mockResolvedValue({
+            challengeName: AuthChallenge.VERIFY_PHONE,
+            session: 'stale-challenge-session',
+          } as any);
+
+          await expect(service.login(loginDto)).rejects.toMatchObject({ code: AuthErrorCode.INVALID_CREDENTIALS });
+
+          expect((mockChallengeService as any).discardSession).toHaveBeenCalledWith('stale-challenge-session');
+          expect(mockSessionService.revokeSession).not.toHaveBeenCalled();
+        });
+
+        it('still refuses the login when withdrawing the session fails', async () => {
+          passwordNoLongerCurrent();
+          mockChallengeHelper.determineAuthResponse.mockResolvedValue({ accessToken: 't', refreshToken: 'r' } as any);
+          mockJwtService.decodeToken.mockReturnValue({ sessionId: '77' } as any);
+          mockSessionService.revokeSession.mockRejectedValue(new Error('database unavailable'));
+
+          await expect(service.login(loginDto)).rejects.toMatchObject({ code: AuthErrorCode.INVALID_CREDENTIALS });
+        });
+      });
+
       it('should update user lastLoginAt and lastLoginIp on successful login', async () => {
         await service.login(loginDto);
 
@@ -2009,7 +2081,11 @@ describe('AuthService', () => {
 
         const result = await service.login(loginDto);
 
-        expect(mockTrustedDeviceService.isDeviceTrusted).toHaveBeenCalledWith('existing-device-token', mockUser.id);
+        expect(mockTrustedDeviceService.isDeviceTrusted).toHaveBeenCalledWith(
+          'existing-device-token',
+          mockUser.id,
+          expect.objectContaining({ id: mockUser.id }),
+        );
         expect(result.trusted).toBe(true);
       });
 
@@ -2409,7 +2485,10 @@ describe('AuthService', () => {
         }
       });
 
-      it('should throw NAuthException if session changed after lock acquisition', async () => {
+      it('should throw NAuthException if the session was revoked before the lock was acquired', async () => {
+        mockSessionService.findByRefreshToken
+          .mockResolvedValueOnce(mockSession) // lookup before the lock
+          .mockResolvedValueOnce(null); // re-read under the lock: no longer this session's token
         mockSessionService.findByIdLight.mockResolvedValue(null);
 
         try {
@@ -2419,6 +2498,18 @@ describe('AuthService', () => {
           expect(error).toBeInstanceOf(NAuthException);
           expect(error.code).toBe(AuthErrorCode.SESSION_NOT_FOUND);
         }
+        expect(mockJwtService.generateTokenPair).not.toHaveBeenCalled();
+        expect(mockSessionService.releaseRefreshLock).toHaveBeenCalled();
+      });
+
+      it('should refuse to refresh a session past its lifetime', async () => {
+        const expired = { ...mockSession, expiresAt: new Date(Date.now() - 1000) };
+        mockSessionService.findByRefreshToken.mockResolvedValue(expired as any);
+
+        await expect(service.refreshToken(createRefreshTokenDto(mockRefreshToken))).rejects.toMatchObject({
+          code: AuthErrorCode.SESSION_EXPIRED,
+        });
+        expect(mockJwtService.generateTokenPair).not.toHaveBeenCalled();
       });
     });
 
@@ -2466,120 +2557,251 @@ describe('AuthService', () => {
     });
 
     describe('Token reuse detection', () => {
-      it('should detect token reuse via atomic mark failure and audit the event', async () => {
-        mockConfig.jwt.refreshToken.reuseDetection = true;
-        // First check passes (token not yet marked)
-        mockSessionService.isRefreshTokenUsed.mockResolvedValue(false);
-        // But atomic mark fails (token was already used by another request)
-        mockSessionService.markRefreshTokenAsUsed.mockResolvedValue(false);
+      describe("a token already marked as used that is still the session's current token", () => {
+        // An earlier exchange of this token began (it was marked) and never finished, so the
+        // session still holds it. The client retrying is not a replay and must not lose its session.
+        beforeEach(() => {
+          mockConfig.jwt.refreshToken.reuseDetection = true;
+          mockSessionService.markRefreshTokenAsUsed.mockResolvedValue(false);
+        });
 
-        try {
+        it('is exchanged again when the earlier attempt left no tokens behind', async () => {
+          mockSessionService.findRotationResult.mockResolvedValue(null);
+
+          const result = await service.refreshToken(createRefreshTokenDto(mockRefreshToken));
+
+          expect(result.accessToken).toBe('new-access-token');
+          expect(result.refreshToken).toBe('new-refresh-token');
+          expect(mockSessionService.updateTokens).toHaveBeenCalledTimes(1);
+          expect(mockSessionService.revokeSession).not.toHaveBeenCalled();
+          expect(mockAuditService.recordEvent).not.toHaveBeenCalledWith(
+            (expect as any).objectContaining({ eventType: AuthAuditEventType.SUSPICIOUS_ACTIVITY }),
+          );
+        });
+
+        it('finishes the earlier attempt with the tokens it had already minted', async () => {
+          const minted = {
+            accessToken: 'access-from-unfinished-exchange',
+            refreshToken: 'refresh-from-unfinished-exchange',
+            accessTokenExpiresAt: 111,
+            refreshTokenExpiresAt: 222,
+          };
+          mockSessionService.findRotationResult.mockResolvedValue(minted);
+          mockJwtService.hashToken.mockImplementation((token: string) => `hash-of-${token}`);
+
+          const result = await service.refreshToken(createRefreshTokenDto(mockRefreshToken));
+
+          expect(result).toEqual(minted);
+          expect(mockSessionService.findRotationResult).toHaveBeenCalledWith(mockRefreshToken);
+          // The session is pointed at those tokens; no second pair is minted
+          expect(mockSessionService.updateTokens).toHaveBeenCalledWith(
+            mockSession.id,
+            'hash-of-access-from-unfinished-exchange',
+            'hash-of-refresh-from-unfinished-exchange',
+          );
+          expect(mockJwtService.generateTokenPair).not.toHaveBeenCalled();
+          expect(mockSessionService.revokeSession).not.toHaveBeenCalled();
+        });
+
+        it('releases the refresh lock either way', async () => {
+          mockSessionService.findRotationResult.mockResolvedValue(null);
+
           await service.refreshToken(createRefreshTokenDto(mockRefreshToken));
-          fail('Should have thrown NAuthException');
-        } catch (error: any) {
-          expect(error).toBeInstanceOf(NAuthException);
-          expect(error.code).toBe(AuthErrorCode.TOKEN_INVALID);
-        }
 
-        // Should audit the reuse attempt
-        expect(mockAuditService.recordEvent).toHaveBeenCalledWith(
-          (expect as any).objectContaining({
-            eventType: AuthAuditEventType.SUSPICIOUS_ACTIVITY,
-            riskFactors: (expect as any).arrayContaining([RiskFactor.TOKEN_REUSE_ATTEMPT]),
-          }),
-        );
+          expect(mockSessionService.releaseRefreshLock).toHaveBeenCalled();
+        });
       });
 
-      it('should handle cookie race condition (same session, token already used)', async () => {
-        mockConfig.jwt.refreshToken.reuseDetection = true;
-        mockSessionService.isRefreshTokenUsed.mockResolvedValue(true);
-        // Token's sessionId matches the session we found (cookie race)
-        mockJwtService.decodeToken.mockReturnValue({
-          ...mockPayload,
-          sessionId: mockSession.id.toString(),
-        } as any);
+      describe('a refresh token that has already been rotated out', () => {
+        const rotatedOut = (): void => {
+          // The hash no longer matches any session: this token was replaced by a newer one
+          mockSessionService.findByRefreshToken.mockResolvedValue(null);
+          mockSessionService.findByIdLight.mockResolvedValue(mockSession);
+        };
 
-        const result = await service.refreshToken(createRefreshTokenDto(mockRefreshToken));
+        it('returns the very same tokens within the grace period (second tab, or a retried request)', async () => {
+          rotatedOut();
+          const firstExchange = {
+            accessToken: 'access-from-first-exchange',
+            refreshToken: 'refresh-from-first-exchange',
+            accessTokenExpiresAt: 111,
+            refreshTokenExpiresAt: 222,
+          };
+          mockSessionService.findRotationResult.mockResolvedValue(firstExchange);
 
-        // Should return current tokens (not throw error)
-        expect(result.accessToken).toBeDefined();
-        expect(result.refreshToken).toBeDefined();
+          const result = await service.refreshToken(createRefreshTokenDto(mockRefreshToken));
+
+          expect(result).toEqual(firstExchange);
+          expect(mockSessionService.findRotationResult).toHaveBeenCalledWith(mockRefreshToken);
+          // Nothing is minted or rotated a second time, and nobody is logged out
+          expect(mockJwtService.generateTokenPair).not.toHaveBeenCalled();
+          expect(mockSessionService.updateTokens).not.toHaveBeenCalled();
+          expect(mockSessionService.revokeSession).not.toHaveBeenCalled();
+        });
+
+        it('is refused once the grace period has passed', async () => {
+          mockConfig.jwt.refreshToken.reuseDetection = false;
+          rotatedOut();
+          mockSessionService.findRotationResult.mockResolvedValue(null);
+
+          await expect(service.refreshToken(createRefreshTokenDto(mockRefreshToken))).rejects.toMatchObject({
+            code: AuthErrorCode.TOKEN_INVALID,
+          });
+
+          expect(mockJwtService.generateTokenPair).not.toHaveBeenCalled();
+          expect(mockSessionService.updateTokens).not.toHaveBeenCalled();
+          // Without reuse detection the session itself is left alone
+          expect(mockSessionService.revokeSession).not.toHaveBeenCalled();
+        });
+
+        it('revokes the session and records suspicious activity when reuse detection is on', async () => {
+          mockConfig.jwt.refreshToken.reuseDetection = true;
+          rotatedOut();
+          mockSessionService.findRotationResult.mockResolvedValue(null);
+          mockSessionService.revokeSession.mockResolvedValue(undefined);
+
+          await expect(service.refreshToken(createRefreshTokenDto(mockRefreshToken))).rejects.toMatchObject({
+            code: AuthErrorCode.TOKEN_INVALID,
+          });
+
+          expect(mockSessionService.revokeSession).toHaveBeenCalledWith(
+            mockSession.id,
+            'Refresh token reuse detected - possible token theft',
+          );
+          expect(mockAuditService.recordEvent).toHaveBeenCalledWith(
+            (expect as any).objectContaining({
+              eventType: AuthAuditEventType.SUSPICIOUS_ACTIVITY,
+              eventStatus: 'SUSPICIOUS',
+              riskFactors: (expect as any).arrayContaining([RiskFactor.TOKEN_THEFT_ATTEMPT]),
+            }),
+          );
+        });
+
+        it('still refuses and revokes when recording the audit event fails', async () => {
+          mockConfig.jwt.refreshToken.reuseDetection = true;
+          rotatedOut();
+          mockAuditService.recordEvent.mockRejectedValue(new Error('Audit error'));
+
+          await expect(service.refreshToken(createRefreshTokenDto(mockRefreshToken))).rejects.toMatchObject({
+            code: AuthErrorCode.TOKEN_INVALID,
+          });
+          expect(mockSessionService.revokeSession).toHaveBeenCalled();
+        });
+
+        it('trusts nothing in a token whose signature does not verify', async () => {
+          mockSessionService.findByRefreshToken.mockResolvedValue(null);
+          mockJwtService.validateRefreshToken.mockResolvedValue({
+            valid: false,
+            error: 'Invalid token signature',
+            errorType: 'invalid',
+          } as any);
+          mockJwtService.decodeToken.mockReturnValue({ sessionId: String(mockSession.id) } as any);
+
+          await expect(service.refreshToken(createRefreshTokenDto(mockRefreshToken))).rejects.toMatchObject({
+            code: AuthErrorCode.SESSION_NOT_FOUND,
+          });
+
+          // The session id inside an unverified token is never used
+          expect(mockJwtService.decodeToken).not.toHaveBeenCalled();
+          expect(mockSessionService.findByIdLight).not.toHaveBeenCalled();
+          expect(mockSessionService.findRotationResult).not.toHaveBeenCalled();
+        });
+
+        describe('when the token is genuine but past its own expiry', () => {
+          const expired = (): void => {
+            mockSessionService.findByRefreshToken.mockResolvedValue(null);
+            mockJwtService.validateRefreshToken.mockResolvedValue({
+              valid: false,
+              error: 'Token has expired',
+              errorType: 'expired',
+            } as any);
+            mockJwtService.decodeToken.mockReturnValue({ sessionId: String(mockSession.id) } as any);
+          };
+
+          it('says the token expired, not that the session is gone, while the session is alive', async () => {
+            mockConfig.jwt.refreshToken.reuseDetection = true;
+            expired();
+            mockSessionService.findByIdLight.mockResolvedValue(mockSession);
+
+            await expect(service.refreshToken(createRefreshTokenDto(mockRefreshToken))).rejects.toMatchObject({
+              code: AuthErrorCode.TOKEN_INVALID,
+              message: 'Refresh token has expired. Please sign in again.',
+            });
+
+            expect(mockSessionService.findByIdLight).toHaveBeenCalledWith(mockSession.id);
+            // An expired token cannot be exchanged, so it is not treated as a replay:
+            // the session that a newer token still holds is left alone
+            expect(mockSessionService.revokeSession).not.toHaveBeenCalled();
+            expect(mockSessionService.findRotationResult).not.toHaveBeenCalled();
+            expect(mockJwtService.generateTokenPair).not.toHaveBeenCalled();
+          });
+
+          it('reports the session as gone when it was revoked', async () => {
+            expired();
+            mockSessionService.findByIdLight.mockResolvedValue({ ...mockSession, isRevoked: true });
+
+            await expect(service.refreshToken(createRefreshTokenDto(mockRefreshToken))).rejects.toMatchObject({
+              code: AuthErrorCode.SESSION_NOT_FOUND,
+            });
+            expect(mockSessionService.findRotationResult).not.toHaveBeenCalled();
+          });
+
+          it('reports the session as gone when it no longer exists', async () => {
+            expired();
+            mockSessionService.findByIdLight.mockResolvedValue(null);
+
+            await expect(service.refreshToken(createRefreshTokenDto(mockRefreshToken))).rejects.toMatchObject({
+              code: AuthErrorCode.SESSION_NOT_FOUND,
+            });
+            expect(mockSessionService.findRotationResult).not.toHaveBeenCalled();
+          });
+        });
+
+        it('is refused when its session no longer exists', async () => {
+          mockSessionService.findByRefreshToken.mockResolvedValue(null);
+          mockSessionService.findByIdLight.mockResolvedValue(null);
+
+          await expect(service.refreshToken(createRefreshTokenDto(mockRefreshToken))).rejects.toMatchObject({
+            code: AuthErrorCode.SESSION_NOT_FOUND,
+          });
+          expect(mockSessionService.findRotationResult).not.toHaveBeenCalled();
+        });
       });
 
-      it('should reject expired JWT in same-session reuse (prevents stale token acceptance)', async () => {
-        mockConfig.jwt.refreshToken.reuseDetection = true;
-        mockSessionService.isRefreshTokenUsed.mockResolvedValue(true);
-        mockJwtService.decodeToken.mockReturnValue({
-          ...mockPayload,
-          sessionId: mockSession.id.toString(),
-        } as any);
-        // JWT has expired - validateRefreshToken returns invalid
-        mockJwtService.validateRefreshToken.mockResolvedValue({
-          valid: false,
-          error: 'Token has expired',
-          errorType: 'expired',
-        } as any);
+      describe('remembering a rotation for the grace period', () => {
+        it('records what the old token became before the session stops recognising it', async () => {
+          const order: string[] = [];
+          mockSessionService.rememberRotation.mockImplementation(async () => {
+            order.push('remember');
+          });
+          mockSessionService.updateTokens.mockImplementation(async () => {
+            order.push('rotate');
+          });
 
-        try {
+          const result = await service.refreshToken(createRefreshTokenDto(mockRefreshToken));
+
+          // Otherwise a second tab arriving in between would look like a replay
+          expect(order).toEqual(['remember', 'rotate']);
+          expect(mockSessionService.rememberRotation).toHaveBeenCalledWith(mockRefreshToken, result, 30);
+        });
+
+        it('uses jwt.refreshToken.rotationGracePeriod when set', async () => {
+          mockConfig.jwt.refreshToken.rotationGracePeriod = 5;
+
           await service.refreshToken(createRefreshTokenDto(mockRefreshToken));
-          fail('Should have thrown NAuthException');
-        } catch (error: any) {
-          expect(error).toBeInstanceOf(NAuthException);
-          expect(error.code).toBe(AuthErrorCode.TOKEN_INVALID);
-          expect(error.message).toContain('expired');
-        }
-      });
 
-      it('should detect attack when token reused from different session', async () => {
-        mockConfig.jwt.refreshToken.reuseDetection = true;
-        mockSessionService.isRefreshTokenUsed.mockResolvedValue(true);
-        // Token's sessionId doesn't match the session we found (attack!)
-        mockJwtService.decodeToken.mockReturnValue({
-          ...mockPayload,
-          sessionId: '999', // Different session ID
-        } as any);
-        mockSessionService.revokeSession.mockResolvedValue(undefined);
+          expect(mockSessionService.rememberRotation).toHaveBeenCalledWith(mockRefreshToken, expect.any(Object), 5);
+        });
 
-        try {
+        it('passes a grace period of zero through, which keeps no record', async () => {
+          mockConfig.jwt.refreshToken.rotationGracePeriod = 0;
+
           await service.refreshToken(createRefreshTokenDto(mockRefreshToken));
-          fail('Should have thrown NAuthException');
-        } catch (error: any) {
-          expect(error).toBeInstanceOf(NAuthException);
-          expect(error.code).toBe(AuthErrorCode.TOKEN_INVALID);
-        }
 
-        expect(mockSessionService.revokeSession).toHaveBeenCalledWith(
-          mockSession.id,
-          'Token reuse detected - possible token theft',
-        );
-        expect(mockAuditService.recordEvent).toHaveBeenCalledWith(
-          (expect as any).objectContaining({
-            eventType: AuthAuditEventType.SUSPICIOUS_ACTIVITY,
-            eventStatus: 'SUSPICIOUS',
-            riskFactors: (expect as any).arrayContaining([RiskFactor.TOKEN_THEFT_ATTEMPT]),
-          }),
-        );
+          expect(mockSessionService.rememberRotation).toHaveBeenCalledWith(mockRefreshToken, expect.any(Object), 0);
+        });
       });
 
-      it('should throw NAuthException if atomic mark fails (reuse detected)', async () => {
-        mockConfig.jwt.refreshToken.reuseDetection = true;
-        mockSessionService.markRefreshTokenAsUsed.mockResolvedValue(false);
-
-        try {
-          await service.refreshToken(createRefreshTokenDto(mockRefreshToken));
-          fail('Should have thrown NAuthException');
-        } catch (error: any) {
-          expect(error).toBeInstanceOf(NAuthException);
-          expect(error.code).toBe(AuthErrorCode.TOKEN_INVALID);
-        }
-
-        expect(mockAuditService.recordEvent).toHaveBeenCalledWith(
-          (expect as any).objectContaining({
-            eventType: AuthAuditEventType.SUSPICIOUS_ACTIVITY,
-            riskFactors: (expect as any).arrayContaining([RiskFactor.TOKEN_REUSE_ATTEMPT]),
-          }),
-        );
-      });
     });
 
     describe('Token family management', () => {
@@ -2592,63 +2814,15 @@ describe('AuthService', () => {
           }),
         );
       });
-
-      it('should audit token reuse attempt when atomic mark fails', async () => {
-        mockConfig.jwt.refreshToken.reuseDetection = true;
-        mockSessionService.isRefreshTokenUsed.mockResolvedValue(false);
-        mockSessionService.markRefreshTokenAsUsed.mockResolvedValue(false);
-
-        try {
-          await service.refreshToken(createRefreshTokenDto(mockRefreshToken));
-          fail('Should have thrown NAuthException');
-        } catch (error: any) {
-          // Expected
-        }
-
-        // Should audit the reuse attempt
-        expect(mockAuditService.recordEvent).toHaveBeenCalledWith(
-          (expect as any).objectContaining({
-            eventType: AuthAuditEventType.SUSPICIOUS_ACTIVITY,
-            riskFactors: (expect as any).arrayContaining([RiskFactor.TOKEN_REUSE_ATTEMPT]),
-          }),
-        );
-      });
     });
 
     describe('Error handling', () => {
-      it('should handle user not found in cookie race scenario', async () => {
-        // Cookie race scenario - token already used for same session
-        mockConfig.jwt.refreshToken.reuseDetection = true;
-        mockSessionService.isRefreshTokenUsed.mockResolvedValue(true);
-        mockJwtService.decodeToken.mockReturnValue({
-          ...mockPayload,
-          sessionId: mockSession.id.toString(),
-        } as any);
-        mockUserRepository.findOne.mockResolvedValue(null);
+      it('should convert an unexpected failure into INTERNAL_ERROR', async () => {
+        mockSessionService.findByRefreshToken.mockRejectedValue(new Error('database unavailable'));
 
-        try {
-          await service.refreshToken(createRefreshTokenDto(mockRefreshToken));
-          fail('Should have thrown NAuthException');
-        } catch (error: any) {
-          expect(error).toBeInstanceOf(NAuthException);
-          expect(error.code).toBe(AuthErrorCode.NOT_FOUND);
-        }
-      });
-
-      it('should handle audit logging errors gracefully in cookie race scenario', async () => {
-        // Cookie race scenario where audit fails
-        mockConfig.jwt.refreshToken.reuseDetection = true;
-        mockSessionService.isRefreshTokenUsed.mockResolvedValue(true);
-        mockJwtService.decodeToken.mockReturnValue({
-          ...mockPayload,
-          sessionId: mockSession.id.toString(),
-        } as any);
-        mockAuditService.recordEvent.mockRejectedValue(new Error('Audit error'));
-
-        const result = await service.refreshToken(createRefreshTokenDto(mockRefreshToken));
-
-        // Should still succeed despite audit error
-        expect(result.accessToken).toBeDefined();
+        await expect(service.refreshToken(createRefreshTokenDto(mockRefreshToken))).rejects.toMatchObject({
+          code: AuthErrorCode.INTERNAL_ERROR,
+        });
       });
     });
 
@@ -3000,19 +3174,50 @@ describe('AuthService', () => {
           username: mockUser.username || undefined,
         });
         expect(mockPasswordService.hashPassword).toHaveBeenCalledWith(changePasswordDto.newPassword);
-        expect(mockUserRepository.save).toHaveBeenCalled();
+        expect(mockUserRepository.update).toHaveBeenCalled();
       });
 
-      it('should update password hash in database', async () => {
+      it('should update only the password columns, and only if the password is still the one verified', async () => {
         await runChangePassword(mockUser, createChangePasswordDto(changePasswordDto));
 
-        expect(mockUserRepository.save).toHaveBeenCalledWith(
-          (expect as any).objectContaining({
+        // A conditional update, not a save of the whole entity read before hashing
+        expect(mockUserRepository.save).not.toHaveBeenCalled();
+        expect(mockUserRepository.update).toHaveBeenCalledWith(
+          { id: mockUser.id, passwordHash: 'hashed-password' },
+          {
             passwordHash: 'new-hashed-password',
             passwordChangedAt: (expect as any).any(Date),
             passwordHistory: (expect as any).any(Array),
-          }),
+            mustChangePassword: false,
+          },
         );
+      });
+
+      it('should refuse when the password was removed after the old one was verified', async () => {
+        // First read: the user with the password being verified. Second read (inside the
+        // update, after verification): the password is gone, e.g. the account was claimed.
+        mockUserRepository.findOne.mockReset();
+        mockUserRepository.findOne
+          .mockResolvedValueOnce({ ...mockUser, passwordHash: 'hashed-password' } as any)
+          .mockResolvedValueOnce({ ...mockUser, passwordHash: null } as any);
+
+        await expect(runChangePassword(mockUser, createChangePasswordDto(changePasswordDto))).rejects.toMatchObject({
+          code: AuthErrorCode.VALIDATION_FAILED,
+        });
+
+        expect(mockPasswordService.hashPassword).not.toHaveBeenCalled();
+        expect(mockUserRepository.update).not.toHaveBeenCalled();
+      });
+
+      it('should fail without revoking sessions when the account changed while the password was hashed', async () => {
+        // The conditional update matches no row: a reset, claim or other change landed first
+        mockUserRepository.update.mockResolvedValueOnce({ affected: 0 } as any);
+
+        await expect(runChangePassword(mockUser, createChangePasswordDto(changePasswordDto))).rejects.toMatchObject({
+          code: AuthErrorCode.VALIDATION_FAILED,
+        });
+
+        expect(mockSessionService.revokeAllUserSessions).not.toHaveBeenCalled();
       });
 
       it('should add old password to history', async () => {
@@ -3080,7 +3285,7 @@ describe('AuthService', () => {
         // Service doesn't check if new hash equals old hash, so this should succeed
         await runChangePassword(mockUser, createChangePasswordDto(changePasswordDto));
 
-        expect(mockUserRepository.save).toHaveBeenCalled();
+        expect(mockUserRepository.update).toHaveBeenCalled();
       });
 
       it('should throw NAuthException if new password is in history', async () => {
@@ -3172,7 +3377,7 @@ describe('AuthService', () => {
         await runChangePassword(mockUser, createChangePasswordDto(changePasswordDto));
 
         // Should still complete password change despite audit error
-        expect(mockUserRepository.save).toHaveBeenCalled();
+        expect(mockUserRepository.update).toHaveBeenCalled();
         expect(mockLogger.error).toHaveBeenCalled();
       });
     });
@@ -3314,6 +3519,40 @@ describe('AuthService', () => {
         });
         expect(mockUserRepository.update).toHaveBeenCalled();
         expect(result).toBeDefined();
+      });
+
+      it('should always act on the authenticated user, whatever `sub` the request carries', async () => {
+        const victimSub = 'c0ffee00-1111-4222-8333-444455556666';
+        mockUserRepository.findOne.mockReset();
+        mockUserRepository.findOne
+          .mockResolvedValueOnce(mockUser as any)
+          .mockResolvedValueOnce({ ...mockUser, firstName: 'Mallory' } as any);
+
+        // A raw request body passed straight through, as an Express or Fastify handler would
+        await runUpdateUserAttributes({ sub: victimSub, firstName: 'Mallory' } as unknown as UpdateUserAttributesDTO);
+
+        // The account is resolved from the caller's own sub, never the one in the body
+        expect(mockUserRepository.findOne).toHaveBeenCalledWith({ where: { sub: mockUser.sub } as any });
+        expect(mockUserRepository.findOne).not.toHaveBeenCalledWith({ where: { sub: victimSub } as any });
+        expect(mockUserRepository.update).toHaveBeenCalledWith(mockUser.id, expect.any(Object));
+      });
+
+      it('should not let the request keep an address verified after changing it', async () => {
+        mockUserRepository.findOne.mockReset();
+        mockUserRepository.findOne
+          .mockResolvedValueOnce({ ...mockUser, isEmailVerified: true } as any)
+          .mockResolvedValueOnce(null) // Email uniqueness check
+          .mockResolvedValueOnce({ ...mockUser, email: 'victim@example.com', isEmailVerified: false } as any);
+
+        await runUpdateUserAttributes({
+          email: 'victim@example.com',
+          retainVerification: true,
+        } as unknown as UpdateUserAttributesDTO);
+
+        expect(mockUserRepository.update).toHaveBeenCalledWith(
+          mockUser.id,
+          expect.objectContaining({ email: 'victim@example.com', isEmailVerified: false }),
+        );
       });
 
       it('should update firstName and lastName', async () => {
@@ -4452,6 +4691,113 @@ describe('AuthService', () => {
       } as any);
     });
 
+    describe('when the account is claimed while the challenge is being answered', () => {
+      // The owner of the email proved it through a social login in between. That claim revoked
+      // what it could see, but not the session this answer creates afterwards.
+      const response: VerifyMFACodeResponse = {
+        session: mockChallengeSessionId,
+        type: 'MFA_REQUIRED',
+        method: 'totp',
+        code: '123456',
+      };
+      const unverified = (): void => {
+        mockChallengeService.validateSession.mockResolvedValue({
+          ...mockChallengeSession,
+          user: { ...mockUser, isEmailVerified: false },
+        } as any);
+      };
+
+      it('re-reads the account under a shared lock, expecting its email to be unproven still', async () => {
+        unverified();
+        const lockedFindOne = jest.fn().mockResolvedValue({ id: mockUser.id });
+        (mockUserRepository as any).manager.transaction.mockImplementation(async (work: any) =>
+          work({ getRepository: () => ({ findOne: lockedFindOne }) }),
+        );
+
+        const result = await service.respondToChallenge(createRespondChallengeDto(response));
+
+        expect(result.accessToken).toBe('access-token');
+        expect(lockedFindOne).toHaveBeenCalledWith({
+          where: { id: mockUser.id, isEmailVerified: false },
+          select: { id: true },
+          loadEagerRelations: false,
+          lock: { mode: 'pessimistic_read' },
+        });
+      });
+
+      it('refuses the answer and revokes the session it had just created', async () => {
+        unverified();
+        (mockUserRepository as any).manager.transaction.mockImplementation(async (work: any) =>
+          work({ getRepository: () => ({ findOne: jest.fn().mockResolvedValue(null) }) }),
+        );
+        mockJwtService.decodeToken.mockReturnValue({ sessionId: '77' } as any);
+
+        await expect(service.respondToChallenge(createRespondChallengeDto(response))).rejects.toMatchObject({
+          code: AuthErrorCode.CHALLENGE_INVALID,
+        });
+
+        expect(mockJwtService.decodeToken).toHaveBeenCalledWith('access-token');
+        expect(mockSessionService.revokeSession).toHaveBeenCalledWith('77', 'Account changed during sign-in');
+      });
+
+      it('discards the next challenge when that is what the answer produced', async () => {
+        unverified();
+        (mockUserRepository as any).manager.transaction.mockImplementation(async (work: any) =>
+          work({ getRepository: () => ({ findOne: jest.fn().mockResolvedValue(null) }) }),
+        );
+        mockChallengeHelper.determineAuthResponse.mockResolvedValue({
+          challengeName: AuthChallenge.VERIFY_PHONE,
+          session: 'next-challenge-session',
+        } as any);
+        (mockChallengeService as any).discardSession = jest.fn().mockResolvedValue(true);
+
+        await expect(service.respondToChallenge(createRespondChallengeDto(response))).rejects.toMatchObject({
+          code: AuthErrorCode.CHALLENGE_INVALID,
+        });
+
+        expect((mockChallengeService as any).discardSession).toHaveBeenCalledWith('next-challenge-session');
+      });
+
+      it('does not re-read an account whose email was already proven: nothing can claim it', async () => {
+        (mockUserRepository as any).manager.transaction.mockClear();
+
+        await service.respondToChallenge(createRespondChallengeDto(response));
+
+        expect((mockUserRepository as any).manager.transaction).not.toHaveBeenCalled();
+      });
+
+      it('does not mistake the answer itself proving the email for a claim', async () => {
+        // Enrolling email MFA inside a challenge verifies a code sent to the address
+        unverified();
+        (mockUserRepository as any).manager.transaction.mockClear();
+        mockMfaService.verifyCode.mockImplementation(async () => {
+          ContextStorage.set('EMAIL_PROVEN_IN_REQUEST', mockUser.id);
+          return { valid: true } as any;
+        });
+
+        const result = await ContextStorage.run(() => service.respondToChallenge(createRespondChallengeDto(response)));
+
+        expect(result.accessToken).toBe('access-token');
+        expect((mockUserRepository as any).manager.transaction).not.toHaveBeenCalled();
+      });
+
+      it('names the unproven account for the handler, so what it writes can be rolled back', async () => {
+        unverified();
+        let named: number | undefined;
+        mockMfaService.verifyCode.mockImplementation(async () => {
+          named = ContextStorage.get<number>('CHALLENGE_UNPROVEN_ACCOUNT');
+          return { valid: true } as any;
+        });
+        (mockUserRepository as any).manager.transaction.mockImplementation(async (work: any) =>
+          work({ getRepository: () => ({ findOne: jest.fn().mockResolvedValue({ id: mockUser.id }) }) }),
+        );
+
+        await ContextStorage.run(() => service.respondToChallenge(createRespondChallengeDto(response)));
+
+        expect(named).toBe(mockUser.id);
+      });
+    });
+
     describe('Successful MFA verification', () => {
       it('should verify TOTP code successfully', async () => {
         const response: VerifyMFACodeResponse = {
@@ -5258,7 +5604,6 @@ describe('AuthService', () => {
         expect(mockPhoneVerificationService.setPhoneAndSendVerification).not.toHaveBeenCalled();
         expect(result.challengeName).toBe(AuthChallenge.VERIFY_PHONE);
       });
-
     });
 
     describe('FORCE_CHANGE_PASSWORD challenge', () => {
@@ -5303,8 +5648,11 @@ describe('AuthService', () => {
         expect(mockChallengeService.validateSession).toHaveBeenCalledWith(mockChallengeSessionId);
         expect(mockPasswordService.validatePassword).toHaveBeenCalled();
         expect(mockPasswordService.hashPassword).toHaveBeenCalledWith('NewPassword123!');
-        // updateUserPassword uses save() not update()
-        expect(mockUserRepository.save).toHaveBeenCalled();
+        // updateUserPassword writes the password columns with a conditional update()
+        expect(mockUserRepository.update).toHaveBeenCalledWith(
+          expect.objectContaining({ id: mockUser.id }),
+          expect.objectContaining({ passwordHash: expect.any(String), mustChangePassword: false }),
+        );
         expect(result).toBeDefined();
       });
 
@@ -6296,9 +6644,9 @@ describe('AuthService', () => {
       mockUserRepository.findOne.mockResolvedValue(mockUser as any);
       (mockTrustedDeviceService.revokeTrustedDeviceById as jest.Mock).mockResolvedValue(false);
 
-      await expect(runWithCurrentUser(mockUser, () => service.revokeTrustedDevice({ deviceId: 7 }))).rejects.toMatchObject(
-        { code: AuthErrorCode.NOT_FOUND },
-      );
+      await expect(
+        runWithCurrentUser(mockUser, () => service.revokeTrustedDevice({ deviceId: 7 })),
+      ).rejects.toMatchObject({ code: AuthErrorCode.NOT_FOUND });
     });
 
     it('should throw FORBIDDEN when unauthenticated', async () => {
@@ -6336,5 +6684,4 @@ describe('AuthService', () => {
       expect(mockAuditService.recordEvent).not.toHaveBeenCalled();
     });
   });
-
 });

@@ -1,6 +1,7 @@
 import { TokenDeliveryHttpService } from './token-delivery-http.service';
 import { NAuthConfig, AuthErrorCode, NAuthException } from '@nauth-toolkit/core';
 import { JwtService } from '@nauth-toolkit/core/internal';
+import { CsrfService } from './csrf.service';
 
 describe('TokenDeliveryHttpService', () => {
   const makeConfig = (method: 'cookies' | 'json' | 'hybrid'): NAuthConfig =>
@@ -162,6 +163,7 @@ describe('TokenDeliveryHttpService', () => {
       generateToken: jest.fn().mockReturnValue('csrf-token'),
       getCookieName: jest.fn().mockReturnValue('nauth_csrf_token'),
       getCookieOptions: jest.fn().mockReturnValue({ httpOnly: false }),
+      isEnabled: jest.fn().mockReturnValue(true),
     };
     const svc = new TokenDeliveryHttpService(makeConfig('cookies'), jwt, mockCsrfService as any);
     const cookies: Array<{ name: string; value: string }> = [];
@@ -183,6 +185,85 @@ describe('TokenDeliveryHttpService', () => {
 
     svc.setCsrfCookie(res, 'token');
     expect(res.setCookie).not.toHaveBeenCalled();
+  });
+
+  describe('CSRF cookie for an application with no security.csrf block', () => {
+    const unconfigured = (csrf?: Record<string, unknown>): NAuthConfig =>
+      ({
+        ...makeConfig('cookies'),
+        tokenDelivery: { method: 'cookies', cookieOptions: { secure: false, sameSite: 'lax', domain: '.example.com' } },
+        security: csrf ? { csrf } : undefined,
+      }) as unknown as NAuthConfig;
+    const jwtWithExp = (): JwtService =>
+      ({ decodeToken: jest.fn(() => ({ exp: Math.floor(Date.now() / 1000) + 60 })) }) as unknown as JwtService;
+
+    it('is issued on login and refresh, following the auth cookie options', () => {
+      const config = unconfigured();
+      const svc = new TokenDeliveryHttpService(config, jwtWithExp(), new CsrfService(config));
+      const res = { cookie: jest.fn() };
+
+      svc.setCsrfCookie(res, 'access-token');
+
+      expect(res.cookie).toHaveBeenCalledTimes(1);
+      const [name, value, options] = res.cookie.mock.calls[0];
+      expect(name).toBe('nauth_csrf_token');
+      expect(value).toMatch(/^[0-9a-f]{64}$/);
+      expect(options).toMatchObject({ httpOnly: false, secure: false, sameSite: 'lax', domain: '.example.com' });
+    });
+
+    it('is not issued when CSRF is switched off', () => {
+      const config = unconfigured({ enabled: false });
+      const svc = new TokenDeliveryHttpService(config, jwtWithExp(), new CsrfService(config));
+      const res = { cookie: jest.fn() };
+
+      svc.setCsrfCookie(res, 'access-token');
+      const issued = svc.ensureCsrfCookie({ cookies: { nauth_access_token: 'a' } }, res);
+
+      expect(issued).toBe(false);
+      expect(res.cookie).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('ensureCsrfCookie', () => {
+    const build = (): { svc: TokenDeliveryHttpService; res: { cookie: jest.Mock } } => {
+      const config = makeConfig('cookies');
+      const jwt = { decodeToken: jest.fn() } as unknown as JwtService;
+      return { svc: new TokenDeliveryHttpService(config, jwt, new CsrfService(config)), res: { cookie: jest.fn() } };
+    };
+
+    it('gives a browser that holds an auth cookie but no CSRF cookie a fresh token', () => {
+      const { svc, res } = build();
+
+      expect(svc.ensureCsrfCookie({ cookies: { nauth_access_token: 'a' } }, res)).toBe(true);
+      expect(res.cookie).toHaveBeenCalledWith(
+        'nauth_csrf_token',
+        expect.stringMatching(/^[0-9a-f]{64}$/),
+        expect.objectContaining({ httpOnly: false }),
+      );
+    });
+
+    it('counts the refresh cookie as an auth cookie', () => {
+      const { svc, res } = build();
+
+      expect(svc.ensureCsrfCookie({ cookies: { nauth_refresh_token: 'r' } }, res)).toBe(true);
+    });
+
+    it('never replaces a token the browser already holds', () => {
+      const { svc, res } = build();
+
+      const issued = svc.ensureCsrfCookie({ cookies: { nauth_access_token: 'a', nauth_csrf_token: 'existing' } }, res);
+
+      expect(issued).toBe(false);
+      expect(res.cookie).not.toHaveBeenCalled();
+    });
+
+    it('does nothing for a request that is not cookie-authenticated', () => {
+      const { svc, res } = build();
+
+      expect(svc.ensureCsrfCookie({ cookies: {} }, res)).toBe(false);
+      expect(svc.ensureCsrfCookie({}, res)).toBe(false);
+      expect(res.cookie).not.toHaveBeenCalled();
+    });
   });
 
   it('should use Express cookie method when available', () => {
@@ -209,5 +290,3 @@ describe('TokenDeliveryHttpService', () => {
     expect(() => svc.setAuthCookies(res, { accessToken: 'token' })).toThrow(NAuthException);
   });
 });
-
-

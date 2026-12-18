@@ -144,9 +144,12 @@ export class FacebookOAuthClient implements OAuthClient {
     try {
       // Facebook Graph API requires specific fields to be requested
       const fields = 'id,email,first_name,last_name,picture';
-      const url = `${this.userInfoEndpoint}?fields=${fields}&access_token=${accessToken}`;
+      // URL-encode the token so it can never add query parameters of its own
+      const url = new URL(this.userInfoEndpoint);
+      url.searchParams.set('fields', fields);
+      url.searchParams.set('access_token', accessToken);
 
-      const response = await fetch(url, {
+      const response = await fetch(url.toString(), {
         method: 'GET',
         headers: {
           'Content-Type': 'application/json',

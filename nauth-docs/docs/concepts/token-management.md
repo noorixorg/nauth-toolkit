@@ -556,7 +556,7 @@ If you're using `@nauth-toolkit/client`, token refresh is handled automatically.
 
 ## Token Rotation
 
-nauth-toolkit always issues a new refresh token on every use — the old token is immediately invalidated. This limits the damage if a refresh token is intercepted.
+nauth-toolkit always issues a new refresh token on every use. The old token stays exchangeable for `rotationGracePeriod` seconds (default 30) and returns the same new tokens during that time, so two tabs refreshing at once or a retried request are not logged out. After that it is refused with `AUTH_TOKEN_INVALID`. This limits the damage if a refresh token is intercepted.
 
 **Enable reuse detection** to catch stolen tokens:
 
@@ -566,16 +566,18 @@ nauth-toolkit always issues a new refresh token on every use — the old token i
     refreshToken: {
       secret: process.env.JWT_REFRESH_SECRET,
       expiresIn: '7d',
-      reuseDetection: true,  // Revoke all sessions when reuse is detected
+      reuseDetection: true,  // Revoke the session when reuse is detected
+      rotationGracePeriod: 30, // Seconds an old token still returns the new tokens (default)
     },
   },
 }
 ```
 
-When `reuseDetection: true` is set and a previously-used refresh token is presented, nauth-toolkit:
+When `reuseDetection: true` is set and a refresh token is presented again after its grace period, nauth-toolkit:
 
-1. Revokes **all active sessions** for that user (prevents the attacker from using other tokens)
-2. Returns `AUTH_TOKEN_REUSE_DETECTED` — the user must log in again
+1. Revokes **the session** the token belongs to, so whoever holds the newer token is signed out too
+2. Records a `SUSPICIOUS_ACTIVITY` audit event
+3. Returns `AUTH_TOKEN_INVALID` — the user must log in again
 
 :::tip[When to Enable]
 Enable `reuseDetection` for security-sensitive applications. Without it, token theft may go undetected until the token expires naturally.
@@ -583,7 +585,7 @@ Enable `reuseDetection` for security-sensitive applications. Without it, token t
 
 ## CSRF Protection
 
-When using `cookies` or `hybrid` mode, CSRF protection is **mandatory**. nauth-toolkit uses the **double-submit cookie pattern**:
+When using `cookies` or `hybrid` mode, CSRF protection is **mandatory**, and it is on by default with the names shown below: no `security.csrf` block is needed to get it. nauth-toolkit uses the **double-submit cookie pattern**:
 
 1. Server sets a CSRF token as a **readable** cookie (not httpOnly)
 2. Frontend reads the cookie and sends the value in a custom header
@@ -610,7 +612,7 @@ sequenceDiagram
     csrf: {
       cookieName: 'nauth_csrf_token',
       headerName: 'x-csrf-token',
-      excludedPaths: ['/webhooks/*'],
+      excludedPaths: ['/webhooks'],   // Matched as a path prefix
     },
   },
 }
@@ -636,8 +638,10 @@ fetch('/api/protected', {
 });
 ```
 
-:::danger[Never Disable CSRF]
+:::danger[Turning CSRF off]
 CSRF protection is **required** for cookie-based authentication. Without it, malicious sites can perform actions on behalf of your users by exploiting automatic cookie sending.
+
+`security.csrf.enabled: false` turns it off. Use it only where the double-submit cookie cannot work, which is a frontend on a different site from the API (it cannot read the API's cookies), and only with `SameSite` cookies and a strict CORS allowlist in place.
 :::
 
 ## Guard Enforcement

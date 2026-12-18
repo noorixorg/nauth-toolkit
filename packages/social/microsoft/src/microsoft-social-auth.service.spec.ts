@@ -478,10 +478,8 @@ describe('MicrosoftSocialAuthService', () => {
 
   describe('auto-link suppression', () => {
     /**
-     * Reporting `verified: false` is not sufficient on its own: the base class links on
-     * `existingUser.isEmailVerified || profile.verified`, so an already-verified local
-     * account is matched by email regardless. These pin the provider-side override that
-     * actually closes it.
+     * The base class only links provider-verified emails. These pin the provider-side override
+     * that also turns auto-link off for an unproven Entra email.
      */
     const callFindOrCreate = async (
       svc: MicrosoftSocialAuthService,

@@ -1,4 +1,4 @@
-import { Repository } from 'typeorm';
+import { EntityManager, Repository } from 'typeorm';
 import { BaseMFADevice, BaseUser } from '../entities';
 import { randomBytes } from 'crypto';
 import { IUser, IMFADevice } from '../interfaces/entities.interface';
@@ -14,6 +14,8 @@ import { MFADeviceMethod, MFADeviceMethods } from '../enums/mfa-method.enum';
 import { ChallengeService } from './challenge.service';
 import { HookRegistryService } from './hook-registry.service';
 import { ContextStorage } from '../utils/context-storage';
+import { rejoinHashList } from '../utils/hash-list';
+import { assertLiveCaller } from './caller-liveness';
 
 /**
  * Base MFA Provider Service
@@ -192,7 +194,7 @@ export abstract class BaseMFAProviderService implements IMFAProviderService {
     // ============================================================================
     // Use TypeORM transaction manager to ensure atomicity across all database adapters
     // Pessimistic write lock prevents concurrent MFA device creation for same user
-    const device = await this.userRepository.manager.transaction(async (transactionalEntityManager) => {
+    const createInTransaction = async (transactionalEntityManager: EntityManager): Promise<IMFADevice> => {
       // Step 1: Lock user row to prevent concurrent MFA setup
       // This works across MySQL and PostgreSQL (TypeORM translates to FOR UPDATE)
       await transactionalEntityManager
@@ -287,6 +289,15 @@ export abstract class BaseMFAProviderService implements IMFAProviderService {
       this.logger?.log?.(`Created new MFA device: type='${this.methodName}', userId=${userId}, deviceId=${saved.id}`);
 
       return saved;
+    };
+
+    // A signed-in user's device only stays if they are still signed in when it is written. The
+    // user row is locked first above, and whoever revokes an account's sessions takes that row
+    // first too, so a device enrolled by a request that was overtaken is rolled back here.
+    const device = await this.userRepository.manager.transaction(async (transactionalEntityManager) => {
+      const created = await createInTransaction(transactionalEntityManager);
+      await assertLiveCaller(transactionalEntityManager);
+      return created;
     });
 
     // ============================================================================
@@ -354,12 +365,10 @@ export abstract class BaseMFAProviderService implements IMFAProviderService {
    * @protected
    */
   protected async updateDeviceUsage(deviceId: number): Promise<void> {
-    const device = await this.mfaDeviceRepository.findOne({ where: { id: deviceId } });
-    if (device) {
-      device.lastUsedAt = new Date();
-      device.usageCount = (device.usageCount || 0) + 1;
-      await this.mfaDeviceRepository.save(device);
-    }
+    // Targeted writes: saving a copy read earlier would re-create a device removed in between,
+    // and two verifications at once would lose one of the counts.
+    await this.mfaDeviceRepository.update({ id: deviceId }, { lastUsedAt: new Date() });
+    await this.mfaDeviceRepository.increment({ id: deviceId }, 'usageCount', 1);
   }
 
   /**
@@ -405,7 +414,13 @@ export abstract class BaseMFAProviderService implements IMFAProviderService {
       userEntityRecord.preferredMfaMethod = primaryDevice?.type || methods[0];
     }
 
-    await this.userRepository.save(userEntity);
+    // Write only the MFA columns, so nothing else on the row is overwritten with stale values
+    await this.userRepository.update({ id: userId }, {
+      mfaEnabled: userEntityRecord.mfaEnabled,
+      mfaEnforcedAt: userEntityRecord.mfaEnforcedAt,
+      mfaMethods: userEntityRecord.mfaMethods,
+      preferredMfaMethod: userEntityRecord.preferredMfaMethod,
+    } as Record<string, unknown>);
 
     // ============================================================================
     // Lifecycle Hook: MFA Method Added (additional methods only)
@@ -545,9 +560,14 @@ export abstract class BaseMFAProviderService implements IMFAProviderService {
     const passwordService = this.passwordService as { hashPassword: (password: string) => Promise<string> };
     const hashedCodes = await Promise.all(codes.map((code) => passwordService.hashPassword(code)));
 
-    // Store hashed codes
+    // Store hashed codes. Only this column is written: `userEntity` is the request's copy of
+    // the user from before the (slow) hashing above, and saving all of it would overwrite
+    // anything that changed meanwhile, such as an administrator locking the account.
     userEntity.backupCodes = hashedCodes;
-    await this.userRepository.save(userEntity);
+    await this.userRepository.update({ id: userEntity.id as number }, { backupCodes: hashedCodes } as Record<
+      string,
+      unknown
+    >);
 
     this.logger?.log?.(`Generated ${codeCount} backup codes for user: ${user.sub}`);
 
@@ -592,8 +612,10 @@ export abstract class BaseMFAProviderService implements IMFAProviderService {
   protected async verifyBackupCode(user: IUser, code: string): Promise<boolean> {
     const userEntity = user as unknown as Record<string, unknown>;
 
-    const backupCodes = userEntity.backupCodes as string[] | undefined;
-    if (!backupCodes || backupCodes.length === 0) {
+    // Hashes contain commas, and a comma-joined array column returns each one in pieces.
+    // Put them back together, or no backup code ever matches.
+    const backupCodes = rejoinHashList(userEntity.backupCodes as string[] | null | undefined);
+    if (backupCodes.length === 0) {
       this.logger?.warn?.('No backup codes available');
       return false;
     }
@@ -614,10 +636,10 @@ export abstract class BaseMFAProviderService implements IMFAProviderService {
     for (let i = 0; i < backupCodes.length; i++) {
       const isValid = await passwordService.verifyPassword(code, backupCodes[i]);
       if (isValid) {
-        // Remove used code
+        // Remove used code. Only this column is written, for the same reason as above.
         backupCodes.splice(i, 1);
         userEntity.backupCodes = backupCodes;
-        await this.userRepository.save(userEntity);
+        await this.userRepository.update({ id: userEntity.id as number }, { backupCodes } as Record<string, unknown>);
 
         this.logger?.log?.(`Backup code verified and removed for user: ${user.sub}`);
 

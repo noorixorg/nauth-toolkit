@@ -1,4 +1,4 @@
-import { Repository } from 'typeorm';
+import { IsNull, Repository } from 'typeorm';
 import { IUser } from '../interfaces/entities.interface';
 import { BaseUser, BaseLoginAttempt, BaseChallengeSession } from '../entities';
 import { PasswordService } from './password.service';
@@ -36,6 +36,8 @@ import { NAuthLogger } from '../utils/nauth-logger';
 import { NAuthException } from '../exceptions/nauth.exception';
 import { AuthErrorCode } from '../enums/error-codes.enum';
 import { ContextStorage } from '../utils/context-storage';
+import { rejoinHashList } from '../utils/hash-list';
+import { RepositoryScope, writeAsLiveCaller } from './caller-liveness';
 import { NAuthRequest } from '../platform/interfaces';
 import {
   getAccessTokenCookieName,
@@ -107,6 +109,38 @@ export class AuthServiceInternalHelpers {
     }
   }
 
+  /**
+   * Count a rejected code against the challenge session.
+   *
+   * The verification services throw on a wrong, expired or exhausted code, so the handlers
+   * must count the attempt before the error leaves them. Without this the session's
+   * `maxAttempts` never applied to email or SMS codes and one session allowed unlimited guesses.
+   * Errors that are not about the code (missing user, storage failure) are not counted.
+   *
+   * @param challengeSession - Challenge session the code was submitted for
+   * @param error - Error thrown by the verification call
+   */
+  private async countRejectedCode(
+    challengeSession: BaseChallengeSession & { user?: BaseUser },
+    error: unknown,
+  ): Promise<void> {
+    if (
+      !(error instanceof NAuthException) ||
+      (error.code !== AuthErrorCode.VERIFICATION_CODE_INVALID &&
+        error.code !== AuthErrorCode.VERIFICATION_CODE_EXPIRED &&
+        error.code !== AuthErrorCode.VERIFICATION_TOO_MANY_ATTEMPTS)
+    ) {
+      return;
+    }
+    try {
+      await this.challengeService.incrementAttempts(challengeSession);
+    } catch (incrementError) {
+      // Non-blocking: the caller still receives the original verification error
+      const errorMessage = incrementError instanceof Error ? incrementError.message : 'Unknown error';
+      this.logger?.error?.(`Failed to count challenge attempt: ${errorMessage}`, { error: incrementError });
+    }
+  }
+
   // ============================================================================
   // Challenge Response Handlers
   // ============================================================================
@@ -135,7 +169,13 @@ export class AuthServiceInternalHelpers {
       code,
       challengeSessionId: challengeSession.id, // Link verification to this specific session
     });
-    const result = await this.emailVerificationService.verifyEmailWithCode(verifyDto);
+    let result: Awaited<ReturnType<EmailVerificationService['verifyEmailWithCode']>>;
+    try {
+      result = await this.emailVerificationService.verifyEmailWithCode(verifyDto);
+    } catch (error) {
+      await this.countRejectedCode(challengeSession, error);
+      throw error;
+    }
     const isVerified = result.message === 'Email verified successfully. Please log in to continue.';
 
     if (!isVerified) {
@@ -295,7 +335,13 @@ export class AuthServiceInternalHelpers {
         code,
         challengeSessionId: challengeSession.id, // Link verification to this specific session
       });
-      const result = await this.phoneVerificationService!.verifyPhoneWithCodeBySub(verifyDto);
+      let result: Awaited<ReturnType<PhoneVerificationService['verifyPhoneWithCodeBySub']>>;
+      try {
+        result = await this.phoneVerificationService!.verifyPhoneWithCodeBySub(verifyDto);
+      } catch (error) {
+        await this.countRejectedCode(challengeSession, error);
+        throw error;
+      }
       const isVerified = result.message === 'Phone verified successfully. Please log in to continue.';
 
       if (!isVerified) {
@@ -378,45 +424,13 @@ export class AuthServiceInternalHelpers {
     // Get client info
     const clientInfo = this.clientInfoService.get();
 
-    // Verify MFA based on method
-    let isValid = false;
-
-    if (method === 'passkey') {
-      const passkeyData = data as VerifyMFAPasskeyResponse;
-      const credential = passkeyData.credential;
-      const deviceId = passkeyData.deviceId;
-
-      // Get expected challenge from session metadata
-      const expectedChallenge = challengeSession.metadata?.passkeyChallenge;
-      if (!expectedChallenge) {
-        throw new NAuthException(AuthErrorCode.CHALLENGE_INVALID, 'No passkey challenge found in session');
-      }
-
-      // Verify passkey via MFAService
-      const wrappedCredential = { credential, expectedChallenge };
-      const verifyResult = await mfaService.verifyCode({
-        sub: user.sub,
-        methodName: MFAMethod.PASSKEY,
-        code: wrappedCredential,
-        ...(deviceId && { deviceId }),
-      });
-      isValid = verifyResult.valid;
-    } else {
-      const codeData = data as VerifyMFACodeResponse;
-      const code = codeData.code;
-      const deviceId = codeData.deviceId;
-
-      // Verify code via MFAService (handles totp, sms, and backup)
-      const verifyResult = await mfaService.verifyCode({
-        sub: user.sub,
-        methodName: method,
-        code,
-        ...(deviceId && { deviceId }),
-      });
-      isValid = verifyResult.valid;
-    }
-
-    if (!isValid) {
+    // ============================================================================
+    // Record a failed MFA attempt: audit it and count it against the challenge session
+    // ============================================================================
+    // Runs for a code the provider reports as wrong AND for one it rejects by throwing
+    // (SMS and email codes throw). Counting only the first case left SMS and email codes
+    // with no attempt limit at all.
+    const recordFailedAttempt = async (): Promise<void> => {
       this.logger?.warn?.(`MFA verification failed for user: ${user.sub}`);
 
       // Audit: Record MFA verification failure
@@ -462,6 +476,62 @@ export class AuthServiceInternalHelpers {
 
       // Increment challenge attempts (session not consumed, so user can retry)
       await this.challengeService.incrementAttempts(challengeSession);
+    };
+
+    // Verify MFA based on method
+    let isValid = false;
+
+    try {
+      if (method === 'passkey') {
+        const passkeyData = data as VerifyMFAPasskeyResponse;
+        const credential = passkeyData.credential;
+        const deviceId = passkeyData.deviceId;
+
+        // Get expected challenge from session metadata
+        const expectedChallenge = challengeSession.metadata?.passkeyChallenge;
+        if (!expectedChallenge) {
+          throw new NAuthException(AuthErrorCode.CHALLENGE_INVALID, 'No passkey challenge found in session');
+        }
+
+        // Verify passkey via MFAService
+        const wrappedCredential = { credential, expectedChallenge };
+        const verifyResult = await mfaService.verifyCode({
+          sub: user.sub,
+          methodName: MFAMethod.PASSKEY,
+          code: wrappedCredential,
+          ...(deviceId && { deviceId }),
+        });
+        isValid = verifyResult.valid;
+      } else {
+        const codeData = data as VerifyMFACodeResponse;
+        const code = codeData.code;
+        const deviceId = codeData.deviceId;
+
+        // Verify code via MFAService (handles totp, sms, and backup)
+        const verifyResult = await mfaService.verifyCode({
+          sub: user.sub,
+          methodName: method,
+          code,
+          ...(deviceId && { deviceId }),
+        });
+        isValid = verifyResult.valid;
+      }
+    } catch (error) {
+      // A rejected code is a failed attempt whichever way the provider reports it.
+      // The original error is kept so the client can tell an expired code from a wrong one.
+      if (
+        error instanceof NAuthException &&
+        (error.code === AuthErrorCode.VERIFICATION_CODE_INVALID ||
+          error.code === AuthErrorCode.VERIFICATION_CODE_EXPIRED ||
+          error.code === AuthErrorCode.VERIFICATION_TOO_MANY_ATTEMPTS)
+      ) {
+        await recordFailedAttempt();
+      }
+      throw error;
+    }
+
+    if (!isValid) {
+      await recordFailedAttempt();
 
       throw new NAuthException(AuthErrorCode.VERIFICATION_CODE_INVALID, 'Invalid MFA code');
     }
@@ -538,7 +608,7 @@ export class AuthServiceInternalHelpers {
       // If a device token is already present, check if it's trusted
       if (deviceToken) {
         try {
-          isTrustedDevice = await trustedDeviceService.isDeviceTrusted(deviceToken, user.id);
+          isTrustedDevice = await trustedDeviceService.isDeviceTrusted(deviceToken, user.id, user);
           if (isTrustedDevice) {
             this.logger?.debug?.(
               `MFA flow: existing trusted device token detected for user ${user.sub} (token reused)`,
@@ -635,6 +705,8 @@ export class AuthServiceInternalHelpers {
         newPassword,
         mustChangePassword: false,
         revokeSessions: true,
+        // The challenge was issued for this password; it must still be the account's
+        expectedPasswordHash: user.passwordHash ?? null,
         revokeReason: 'Password changed (force change password)',
         audit: {
           eventType: AuthAuditEventType.PASSWORD_CHANGED,
@@ -1071,6 +1143,9 @@ export class AuthServiceInternalHelpers {
       // the window reads as expired and REQUIRED/ADAPTIVE enforcement demands MFA setup
       // on the very first login, ignoring mfa.gracePeriod entirely.
       'user.createdAt',
+      // Required to tell whether a remembered device was trusted before MFA was enrolled.
+      // Together with passwordChangedAt above it decides if that trust still counts.
+      'user.mfaEnforcedAt',
     ]);
 
     return (await queryBuilder.getOne()) as IUser | null;
@@ -1104,7 +1179,21 @@ export class AuthServiceInternalHelpers {
       mustChangePassword: boolean;
       revokeSessions: boolean;
       revokeReason: string;
+      /**
+       * The password hash the caller's authority rests on: the hash an old password was just
+       * verified against, or `null` when the caller relied on the account having no password.
+       * The update is refused if the account's hash is anything else by the time it is
+       * written. Omit only where the caller's authority does not depend on the current
+       * password (an administrator setting one).
+       */
+      expectedPasswordHash?: string | null;
       beforePersist?: () => Promise<void>;
+      /**
+       * A last check that runs in the same transaction as the password write, after it. Throw
+       * to roll the write back. For a caller whose authority (a reset code, say) can be
+       * withdrawn while the new password is being hashed.
+       */
+      confirmInTransaction?: (scope: RepositoryScope) => Promise<void>;
       audit?: {
         eventType: AuthAuditEventType;
         eventStatus: 'SUCCESS' | 'FAILURE' | 'INFO' | 'SUSPICIOUS';
@@ -1118,6 +1207,7 @@ export class AuthServiceInternalHelpers {
     auditService: AuthAuditService | undefined,
   ): Promise<{ sessionsRevoked: number }> {
     const { user, newPassword, mustChangePassword, revokeSessions, revokeReason, beforePersist, audit } = params;
+    const { expectedPasswordHash } = params;
 
     // ============================================================================
     // Load full user entity (important for passwordHistory serialization + reuse checks)
@@ -1126,6 +1216,23 @@ export class AuthServiceInternalHelpers {
     const userEntity = (await this.userRepository.findOne({ where: { id: user.id } })) as IUser | null;
     if (!userEntity) {
       throw new NAuthException(AuthErrorCode.NOT_FOUND, 'User not found');
+    }
+
+    // ============================================================================
+    // SECURITY: the password must still be the one the caller's authority rests on
+    // ============================================================================
+    // A caller verifies the old password (or a challenge issued for it) against a copy of
+    // the user read earlier, then spends hundreds of milliseconds hashing. If the password
+    // was reset, changed or removed in between, that proof is void: without this check the
+    // stale request would go on to install its own password on the account.
+    if (expectedPasswordHash !== undefined && (userEntity.passwordHash ?? null) !== (expectedPasswordHash ?? null)) {
+      this.logger?.warn?.(
+        `Password update refused - the password changed since it was verified (sub: ${userEntity.sub})`,
+      );
+      throw new NAuthException(
+        AuthErrorCode.VALIDATION_FAILED,
+        'Your account changed while the password was being updated. Please try again.',
+      );
     }
 
     // ============================================================================
@@ -1141,8 +1248,12 @@ export class AuthServiceInternalHelpers {
       });
     }
 
+    // Hashes contain commas, and a comma-joined array column returns each one in pieces.
+    // Put them back together, or no earlier password is ever recognised.
+    const passwordHistory = rejoinHashList(userEntity.passwordHistory);
+
     if (this.config.password?.historyCount) {
-      const historyToCheck = userEntity.passwordHistory || [];
+      const historyToCheck = passwordHistory;
       const allPreviousPasswords = userEntity.passwordHash
         ? [userEntity.passwordHash, ...historyToCheck]
         : historyToCheck;
@@ -1162,14 +1273,54 @@ export class AuthServiceInternalHelpers {
     // ============================================================================
     const newHash = await passwordService.hashPassword(newPassword);
     const newHistory = userEntity.passwordHash
-      ? passwordService.addToHistory(userEntity.passwordHistory || [], userEntity.passwordHash)
-      : userEntity.passwordHistory || [];
+      ? passwordService.addToHistory(passwordHistory, userEntity.passwordHash)
+      : passwordHistory;
 
+    // ============================================================================
+    // Persist: only the password columns, and only if the password is still the one read above
+    // ============================================================================
+    // Hashing takes a few hundred milliseconds, and `userEntity` was read before it. Saving the
+    // whole entity back would overwrite anything that changed in that time with stale values:
+    // a concurrent reset, an administrator's lock, or an account claim would be silently undone.
+    // So write just these columns, conditional on the password hash not having changed.
+    //
+    // A signed-in caller must also still be signed in when the write lands (their session is
+    // read again, under a lock, in the same transaction), and a caller acting on a reset code
+    // gets the same last look at that code through `confirmInTransaction`.
+    const previousHash = userEntity.passwordHash ?? null;
+    const passwordChangedAt = new Date();
+    const { confirmInTransaction } = params;
+    await writeAsLiveCaller(
+      this.userRepository,
+      async (scope) => {
+        const persisted = await scope(this.userRepository).update(
+          { id: userEntity.id, passwordHash: previousHash === null ? IsNull() : previousHash },
+          {
+            passwordHash: newHash,
+            passwordChangedAt,
+            passwordHistory: newHistory,
+            mustChangePassword,
+          },
+        );
+        if (!persisted.affected) {
+          this.logger?.warn?.(
+            `Password update aborted - the account changed during the update (sub: ${userEntity.sub})`,
+          );
+          throw new NAuthException(
+            AuthErrorCode.VALIDATION_FAILED,
+            'Your account changed while the password was being updated. Please try again.',
+          );
+        }
+        if (confirmInTransaction) {
+          await confirmInTransaction(scope);
+        }
+      },
+      { alwaysTransactional: Boolean(confirmInTransaction) },
+    );
     userEntity.passwordHash = newHash;
-    userEntity.passwordChangedAt = new Date();
+    userEntity.passwordChangedAt = passwordChangedAt;
     userEntity.passwordHistory = newHistory;
     userEntity.mustChangePassword = mustChangePassword;
-    await this.userRepository.save(userEntity as unknown as BaseUser);
 
     // ============================================================================
     // Session revocation

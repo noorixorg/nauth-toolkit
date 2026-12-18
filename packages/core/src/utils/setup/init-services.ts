@@ -422,6 +422,7 @@ export function initServices(
     clientInfoService,
     hookRegistry,
     authorizationService,
+    storageAdapter,
   );
 
   // ============================================================================

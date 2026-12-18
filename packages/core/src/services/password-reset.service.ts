@@ -1,5 +1,7 @@
-import { Repository, IsNull } from 'typeorm';
+import { Repository, IsNull, Not } from 'typeorm';
 import * as crypto from 'crypto';
+import { codesMatch, consumeToken, releaseAttempt, reserveAttempt } from './verification-code';
+import { RepositoryScope, existsLocked, unscoped } from './caller-liveness';
 import { BaseVerificationToken } from '../entities';
 import { EmailProvider, SMSProvider } from '../interfaces/provider.interface';
 import { StorageAdapter } from '../interfaces/storage-adapter.interface';
@@ -448,8 +450,36 @@ export class PasswordResetService {
     // ============================================================================
     // Mark as used
     // ============================================================================
-    tokenEntity.usedAt = new Date();
-    await this.verificationTokenRepo.save(tokenEntity);
+    // Conditional on the token still being unused, so one code cannot complete two resets
+    // submitted at the same moment.
+    if (!(await consumeToken(this.verificationTokenRepo, tokenEntity.id))) {
+      throw new NAuthException(AuthErrorCode.PASSWORD_RESET_CODE_INVALID, 'Invalid password reset code or token');
+    }
+  }
+
+  /**
+   * Whether the user has a reset code on record that has been used.
+   *
+   * Called in the same transaction as the password write that the code authorised, straight
+   * after it. An account claim deletes the account's codes, so finding none means the account
+   * changed hands after the code was accepted and the write must be rolled back. The read takes
+   * a shared lock, so it waits for a deletion that is in progress.
+   *
+   * @param user - Target user
+   * @param tokenType - Token type ('password_reset' | 'admin_password_reset')
+   * @param scope - Repository scope of the transaction the password is written in
+   * @returns Whether a used code of this type exists for the user
+   */
+  async hasConsumedCode(
+    user: IUser,
+    tokenType: 'password_reset' | 'admin_password_reset' = 'password_reset',
+    scope: RepositoryScope = unscoped,
+  ): Promise<boolean> {
+    return await existsLocked(scope(this.verificationTokenRepo), {
+      userId: user.id,
+      type: tokenType,
+      usedAt: Not(IsNull()),
+    });
   }
 
   /**
@@ -485,8 +515,9 @@ export class PasswordResetService {
    * Validate a verification code or token and return its entity, without marking it used.
    *
    * Shared core of {@link consumeValidCode} and {@link verifyValidCode}: existence,
-   * expiry, code/token match, and attempt tracking (codes only). Increments the attempt
-   * counter on a code mismatch, exactly as before the split.
+   * expiry, code/token match, and attempt tracking (codes only). A wrong code uses up one
+   * attempt; a correct one does not. The attempt is counted atomically before the code is
+   * compared, so the limit holds under concurrent guesses.
    *
    * @param user - Target user
    * @param codeOrToken - Verification code (short) or token (long)
@@ -544,22 +575,25 @@ export class PasswordResetService {
           ? (this.config.password?.adminPasswordReset?.maxAttempts ?? 3)
           : (this.config.password?.passwordReset?.maxAttempts ?? 3);
 
-      if (token.attempts >= maxAttempts) {
+      // SECURITY: count the attempt BEFORE comparing, with an atomic conditional increment.
+      // Reading `attempts`, comparing, then writing `attempts + 1` let any number of guesses
+      // sent at the same moment all read 0 and all be compared, so the limit did not hold.
+      const attemptReserved = await reserveAttempt(this.verificationTokenRepo, token.id, maxAttempts);
+      if (!attemptReserved) {
         throw new NAuthException(
           AuthErrorCode.PASSWORD_RESET_MAX_ATTEMPTS,
           'Too many failed attempts. Please request a new code.',
         );
       }
 
-      if (!token.code || token.code !== codeOrToken) {
-        // Increment attempts (non-blocking)
-        try {
-          await this.verificationTokenRepo.update({ id: token.id }, { attempts: token.attempts + 1 });
-        } catch {
-          // Non-blocking: attempts are best-effort
-        }
+      if (!codesMatch(token.code, codeOrToken)) {
         throw new NAuthException(AuthErrorCode.PASSWORD_RESET_CODE_INVALID, 'Invalid password reset code');
       }
+
+      // A correct code is not a failed attempt. Hand the attempt back so that verifying the
+      // code and then consuming it (or retrying with a stronger password) does not use up
+      // the allowance.
+      await releaseAttempt(this.verificationTokenRepo, token.id);
     }
 
     return tokenEntity;

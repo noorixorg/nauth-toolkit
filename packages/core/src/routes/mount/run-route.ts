@@ -10,6 +10,7 @@
 
 import { ensureValidatedDto } from '../../utils/dto-validator';
 import { NAuthConfig } from '../../interfaces/config.interface';
+import { resolveDeliveryForRequest } from '../../utils/token-delivery-policy';
 import { AnyNAuthRouteDefinition, NAuthRouteContext } from '../route-manifest.types';
 import { NAuthRouteServices } from '../route-services';
 
@@ -19,6 +20,35 @@ export interface RouteInvocation {
   query?: Record<string, unknown>;
   params?: Record<string, string>;
   cookies?: Record<string, string | undefined>;
+  /** Delivery the route or its mount is pinned to, when it is pinned. */
+  delivery?: 'json' | 'cookies';
+  /** The request's `Origin` header, which classifies a hybrid request that is not pinned. */
+  origin?: string;
+}
+
+/**
+ * Work out how this request's tokens will be delivered.
+ *
+ * Follows the same precedence as the token-delivery handlers, so the answer always matches
+ * the transport the response will actually use: a pinned route or mount wins, then the
+ * hybrid origin policy, then the configured `tokenDelivery.method`.
+ *
+ * @param config - The active configuration
+ * @param request - The pinned delivery and origin of the request, when known
+ * @returns `'cookies'` or `'json'`
+ */
+export function resolveRouteDelivery(
+  config: NAuthConfig,
+  request: Pick<RouteInvocation, 'delivery' | 'origin'>,
+): 'json' | 'cookies' {
+  if (request.delivery) {
+    return request.delivery;
+  }
+  const method = config.tokenDelivery?.method ?? 'json';
+  if (method === 'hybrid') {
+    return resolveDeliveryForRequest({ headers: { origin: request.origin ?? '' } }, config.tokenDelivery?.hybridPolicy);
+  }
+  return method === 'cookies' ? 'cookies' : 'json';
 }
 
 /**
@@ -80,6 +110,7 @@ export async function runRoute(
     params: request.params ?? {},
     query: request.query ?? {},
     cookies: request.cookies ?? {},
+    delivery: resolveRouteDelivery(config, request),
     services,
     config,
   };

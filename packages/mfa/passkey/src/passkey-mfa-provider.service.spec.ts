@@ -52,6 +52,8 @@ describe('PasskeyMFAProviderService', () => {
       save: jest.fn(),
       find: jest.fn(),
       findOne: jest.fn(),
+      update: jest.fn().mockResolvedValue({ affected: 1 }),
+      increment: jest.fn().mockResolvedValue({ affected: 1 }),
     } as any;
 
     // Create mock transactional entity manager factory
@@ -84,6 +86,8 @@ describe('PasskeyMFAProviderService', () => {
 
     mockUserRepository = {
       save: jest.fn(),
+      // MFA flags are written with a targeted update, not a save of the whole entity
+      update: jest.fn().mockResolvedValue({ affected: 1 }),
       findOne: jest.fn(),
       target: BaseUser,
       manager: {
@@ -330,7 +334,10 @@ describe('PasskeyMFAProviderService', () => {
       expect(mockPasskeyService.verifyRegistration).toHaveBeenCalledWith(mockCredential, 'expected-challenge', ['usb']);
       // Device is created via transaction manager's getRepository
       expect(mockUserRepository.manager.transaction).toHaveBeenCalled();
-      expect(mockUserRepository.save).toHaveBeenCalled();
+      expect(mockUserRepository.update).toHaveBeenCalledWith(
+        { id: expect.any(Number) },
+        expect.objectContaining({ mfaEnabled: true }),
+      );
     });
 
     it('should throw error when expectedChallenge is missing', async () => {
@@ -489,7 +496,7 @@ describe('PasskeyMFAProviderService', () => {
           credentialId: 'credential-id',
         }),
       );
-      expect(mockMfaDeviceRepository.save).toHaveBeenCalled();
+      expect(mockMfaDeviceRepository.update).toHaveBeenCalled();
     });
 
     it('should return false for invalid verification data format', async () => {
@@ -556,10 +563,14 @@ describe('PasskeyMFAProviderService', () => {
 
       await runAs(mockUser, async () => await service.verify(verificationData));
 
-      const saveCall = mockMfaDeviceRepository.save.mock.calls[0][0] as any;
-      expect(saveCall.counter).toBe(1);
-      expect(saveCall.lastUsedAt).toBeInstanceOf(Date);
-      expect(saveCall.usageCount).toBeGreaterThan(0);
+      // Written by id, column by column. Saving the device that was read would re-create one
+      // that was removed while the passkey was being verified.
+      const [where, written] = (mockMfaDeviceRepository.update as jest.Mock).mock.calls[0];
+      expect(where).toEqual({ id: (mockDevice as any).id });
+      expect(written.counter).toBe(1);
+      expect(written.lastUsedAt).toBeInstanceOf(Date);
+      expect(mockMfaDeviceRepository.increment).toHaveBeenCalledWith({ id: (mockDevice as any).id }, 'usageCount', 1);
+      expect(mockMfaDeviceRepository.save).not.toHaveBeenCalled();
     });
 
     it('should return false when verification fails', async () => {
@@ -719,6 +730,7 @@ describe('PasskeyMFAProviderService', () => {
         .fn()
         .mockResolvedValue({ id: 1, sub: 'user-123', mfaEnabled, mfaMethods: previousMethods });
       userRepository.save = jest.fn().mockResolvedValue(undefined);
+      userRepository.update = jest.fn().mockResolvedValue({ affected: 1 });
       deviceRepository.find = jest.fn().mockResolvedValue(devices);
     }
 

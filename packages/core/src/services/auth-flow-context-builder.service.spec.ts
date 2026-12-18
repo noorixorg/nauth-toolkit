@@ -143,7 +143,12 @@ describe('AuthFlowContextBuilder', () => {
       });
 
       expect(context.computed.isDeviceTrusted).toBe(true);
-      expect(mockTrustedDeviceService.validateDeviceToken).toHaveBeenCalledWith('device-token-123', mockUser.id);
+      // The user goes along so trust granted before its current password or MFA enrolment is ignored
+      expect(mockTrustedDeviceService.validateDeviceToken).toHaveBeenCalledWith(
+        'device-token-123',
+        mockUser.id,
+        mockUser,
+      );
     });
 
     it('should calculate grace period correctly', async () => {
@@ -209,7 +214,8 @@ describe('AuthFlowContextBuilder', () => {
 
     it('should handle social auth method', async () => {
       const context = await service.build({
-        user: mockUser,
+        // The provider vouched for the address, so the account was created verified
+        user: { ...mockUser, isEmailVerified: true },
         config: mockConfig,
         authMethod: 'social',
         authProvider: 'google',
@@ -217,7 +223,28 @@ describe('AuthFlowContextBuilder', () => {
 
       expect(context.authMethod).toBe('social');
       expect(context.authProvider).toBe('google');
-      expect(context.computed.isEmailVerificationRequired).toBe(false); // Social users have pre-verified email
+      expect(context.computed.isEmailVerificationRequired).toBe(false);
+    });
+
+    describe('a social login whose provider did not verify the email', () => {
+      const unverified = { ...mockUser, isEmailVerified: false };
+      const build = (verificationMethod: 'none' | 'email' | 'phone' | 'both'): ReturnType<typeof service.build> =>
+        service.build({
+          user: unverified,
+          config: { ...mockConfig, signup: { ...mockConfig.signup, verificationMethod } },
+          authMethod: 'social',
+          authProvider: 'microsoft',
+        });
+
+      it.each(['email', 'both'] as const)('must verify the address when verificationMethod is %s', async (method) => {
+        const context = await build(method);
+        expect(context.computed.isEmailVerificationRequired).toBe(true);
+      });
+
+      it.each(['none', 'phone'] as const)('is not asked when verificationMethod is %s', async (method) => {
+        const context = await build(method);
+        expect(context.computed.isEmailVerificationRequired).toBe(false);
+      });
     });
 
     describe('MFA setup requirement', () => {

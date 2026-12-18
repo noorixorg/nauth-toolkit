@@ -26,7 +26,7 @@ The `CsrfGuard` protects against Cross-Site Request Forgery (CSRF) attacks when 
 
 **Key Features:**
 
-- Automatic enforcement when `tokenDelivery.method === 'cookies'` or `'hybrid'`
+- Automatic enforcement when `tokenDelivery.method === 'cookies'` or `'hybrid'`, with or without a `security.csrf` block
 - Skips safe HTTP methods (GET, HEAD, OPTIONS)
 - Respects `@Public()` decorator
 - Supports excluded paths configuration
@@ -40,8 +40,10 @@ The `CsrfGuard` protects against Cross-Site Request Forgery (CSRF) attacks when 
 - Throws `NAuthException` on validation failure
 
 :::note
-Auto-applied globally via `AuthModule` when `tokenDelivery.method === 'cookies'` or `'hybrid'`. No manual configuration needed.
+Auto-applied globally via `AuthModule` when `tokenDelivery.method === 'cookies'` or `'hybrid'`. No manual configuration needed: without a `security.csrf` block it uses the default cookie (`nauth_csrf_token`) and header (`x-csrf-token`).
 :::
+
+The CSRF cookie is issued on login and refresh. A browser that holds an auth cookie but no CSRF cookie is given one on its next `GET` or `HEAD` request.
 
 ## Usage
 
@@ -189,12 +191,15 @@ fetch('/api/sensitive-action', {
 
 ```json
 {
-  "statusCode": 403,
+  "statusCode": 401,
+  "code": "AUTH_CSRF_TOKEN_MISSING",
   "message": "CSRF token missing in header: x-csrf-token",
-  "error": "Forbidden",
-  "code": "CSRF_TOKEN_MISSING"
+  "timestamp": "2026-01-15T09:30:00.000Z",
+  "path": "/auth/profile"
 }
 ```
+
+Both codes are returned with HTTP `401`, like every other `AUTH_*` code. A client that refreshes its session on any `401` should check `code` first: refreshing does not fix a missing CSRF header.
 
 ## Configuration
 
@@ -217,6 +222,22 @@ Configure CSRF behavior via `NAuthConfig`:
         path: '/',
       },
     },
+  },
+}
+```
+
+### Cookie options
+
+With `security.csrf.cookieOptions` set, those values are used, and anything left out falls back to `secure: true`, `sameSite: 'strict'` and no domain. With it omitted, the cookie takes `secure`, `sameSite` and `domain` from `tokenDelivery.cookieOptions`, so the frontend that receives the auth cookies can read it too.
+
+### Turning it off
+
+A frontend on a different site from the API cannot read the API's cookies, so it can never send the token back. Turn the check off there, and rely on `SameSite` cookies with a strict CORS allowlist:
+
+```typescript
+{
+  security: {
+    csrf: { enabled: false },
   },
 }
 ```

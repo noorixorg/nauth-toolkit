@@ -105,6 +105,21 @@ describe('CsrfService', () => {
       const isValid = service.validateToken('', '');
       expect(isValid).toBe(false);
     });
+
+    it('returns false, and does not throw, when the tokens differ in length', () => {
+      const cookieToken = service.generateToken();
+
+      expect(service.validateToken('short', cookieToken)).toBe(false);
+      expect(service.validateToken(cookieToken + 'ff', cookieToken)).toBe(false);
+    });
+  });
+
+  describe('isEnabled', () => {
+    it('is on unless the application switches it off', () => {
+      expect(new CsrfService({} as NAuthConfig).isEnabled()).toBe(true);
+      expect(new CsrfService({ security: { csrf: {} } } as NAuthConfig).isEnabled()).toBe(true);
+      expect(new CsrfService({ security: { csrf: { enabled: false } } } as NAuthConfig).isEnabled()).toBe(false);
+    });
   });
 
   describe('getCookieName', () => {

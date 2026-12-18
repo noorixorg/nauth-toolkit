@@ -75,6 +75,7 @@ type UserProfileUpdateSource =
 **Included Changes:**
 - Core attributes: `firstName`, `lastName`, `username`, `email`, `phone`, `metadata`
 - Verification status: `isEmailVerified`, `isPhoneVerified`
+- A social login [claiming an account with an unverified email](/docs/guides/social/how-social-login-works#account-linking): `updateSource` is `'email_verification'` and `phone` changes to `null` if one was set
 
 **Excluded Changes:**
 - Password changes (use `IPasswordChangedHook`)

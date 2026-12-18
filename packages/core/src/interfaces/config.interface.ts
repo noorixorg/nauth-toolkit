@@ -878,8 +878,22 @@ export interface RefreshTokenConfig {
 
   /**
    * Enable refresh token reuse detection
+   *
+   * When a refresh token that was already exchanged is presented again after
+   * `rotationGracePeriod`, the session is revoked as well as the request refused.
    */
   reuseDetection?: boolean;
+
+  /**
+   * Seconds a refresh token stays exchangeable after it has been rotated out.
+   *
+   * Within this period the old token returns the same new tokens it was first exchanged
+   * for, which covers two browser tabs refreshing at once and a client retrying after a
+   * lost response. After it, the old token is refused. Set to `0` for no grace at all.
+   *
+   * @default 30
+   */
+  rotationGracePeriod?: number;
 }
 
 export interface SignupConfig {
@@ -1410,7 +1424,8 @@ export interface SecurityConfig {
    * (tokenDelivery.method === 'cookies' or 'hybrid' with web origins).
    *
    * CSRF protection prevents Cross-Site Request Forgery attacks when tokens are stored in cookies.
-   * The CSRF Guard is automatically registered when tokenDelivery.method === 'cookies' or 'hybrid'.
+   * It is on whenever tokenDelivery.method === 'cookies' or 'hybrid', with the defaults below,
+   * whether or not this block is present. Set `enabled: false` to turn it off.
    * CSRF tokens are automatically generated and set as cookies on login/refresh.
    *
    * Frontend must:
@@ -1434,6 +1449,18 @@ export interface SecurityConfig {
    * ```
    */
   csrf?: {
+    /**
+     * Turn CSRF protection off.
+     *
+     * Protection is on by default in cookie and hybrid delivery. Set `false` only when the
+     * double-submit cookie cannot work for the deployment (typically a frontend on a different
+     * site from the API, which cannot read the API's cookies) and another defence is in place,
+     * such as `SameSite` cookies with a strict CORS allowlist.
+     *
+     * @default true
+     */
+    enabled?: boolean;
+
     /**
      * Name of the CSRF cookie
      *
@@ -1470,7 +1497,9 @@ export interface SecurityConfig {
 
     /**
      * Cookie options for CSRF token
-     * Default: { secure: true, sameSite: 'strict' }
+     * Default: { secure: true, sameSite: 'strict' }. When this object is omitted altogether, the
+     * NestJS adapter takes `secure`, `sameSite` and `domain` from `tokenDelivery.cookieOptions`,
+     * so the frontend that receives the auth cookies can also read this one.
      *
      * Note: httpOnly is always false (hardcoded) - CSRF token must be readable by JavaScript
      */
@@ -2200,6 +2229,27 @@ export interface MFAConfig {
    * @default 30
    */
   rememberDeviceDays?: number;
+
+  /**
+   * How many MFA verifications a user may fail within `attemptWindow` before further
+   * verification is refused with `VERIFICATION_TOO_MANY_ATTEMPTS`, across every sign-in.
+   *
+   * A sign-in challenge allows only a few guesses, but each new sign-in starts a fresh
+   * challenge. Without a limit that spans them, someone who knows the password can keep
+   * signing in and guess a six-digit code. The count is cleared when a code is accepted.
+   * Set `0` to turn the limit off.
+   *
+   * @default 10
+   */
+  maxAttemptsPerUser?: number;
+
+  /**
+   * Window, in seconds, over which `maxAttemptsPerUser` is counted. It starts at the first
+   * failed verification and a user who is blocked can try again when it ends.
+   *
+   * @default 3600
+   */
+  attemptWindow?: number;
 
   /**
    * Bypass MFA verification for trusted devices

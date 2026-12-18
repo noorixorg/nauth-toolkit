@@ -59,6 +59,12 @@ export interface NAuthRouteContext<TDto extends object = object> {
   readonly query: Record<string, unknown>;
   /** Request cookies, so `refresh` can fall back to the configured refresh cookie. */
   readonly cookies: Record<string, string | undefined>;
+  /**
+   * How this request's tokens are delivered. `refresh` reads the refresh cookie only when this
+   * is `'cookies'`: on a JSON route the new tokens go into the response body, which would hand
+   * an httpOnly cookie's value to page script.
+   */
+  readonly delivery: 'json' | 'cookies';
   /** The resolved service container. */
   readonly services: NAuthRouteServices;
   /** The active configuration. */

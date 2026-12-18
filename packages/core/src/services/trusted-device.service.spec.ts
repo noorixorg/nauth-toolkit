@@ -82,6 +82,32 @@ describe('TrustedDeviceService', () => {
   // ============================================================================
 
   describe('createTrustedDevice', () => {
+    it('writes through the repository of the transaction it is given', async () => {
+      // So the write can be rolled back if the caller turns out to have been signed out meanwhile
+      const inTransaction = {
+        findOne: jest.fn().mockResolvedValue(null),
+        create: jest.fn().mockReturnValue(mockTrustedDevice as any),
+        save: jest.fn().mockResolvedValue(mockTrustedDevice as any),
+        update: jest.fn(),
+      };
+
+      const token = await service.createTrustedDevice(
+        1,
+        'Laptop',
+        'desktop',
+        '1.2.3.4',
+        'agent',
+        'macOS',
+        'Chrome',
+        (() => inTransaction) as any,
+      );
+
+      expect(token).toEqual((expect as any).any(String));
+      expect(inTransaction.save).toHaveBeenCalledTimes(1);
+      expect(mockRepository.save).not.toHaveBeenCalled();
+      expect(mockRepository.findOne).not.toHaveBeenCalled();
+    });
+
     it('should create trusted device successfully', async () => {
       mockRepository.findOne.mockResolvedValue(null);
       mockRepository.create.mockReturnValue(mockTrustedDevice as any);
@@ -251,6 +277,91 @@ describe('TrustedDeviceService', () => {
       const result = await serviceDisabled.isDeviceTrusted('token', 1);
 
       expect(result).toBe(false);
+    });
+
+    describe('trust older than the account credentials it stands in for', () => {
+      const HOUR = 60 * 60 * 1000;
+      const trustedAt = new Date(Date.now() - 24 * HOUR);
+      const liveDevice = (): any => ({
+        ...mockTrustedDevice,
+        createdAt: trustedAt,
+        lastUsedAt: new Date(),
+        trustedUntil: new Date(Date.now() + 30 * 24 * HOUR),
+      });
+
+      it('is refused when the device was trusted before MFA was enrolled, and the record is removed', async () => {
+        mockRepository.findOne.mockResolvedValue(liveDevice());
+
+        const result = await service.isDeviceTrusted('device-token', 1, {
+          mfaEnforcedAt: new Date(Date.now() - HOUR), // MFA enrolled after the device was trusted
+        });
+
+        expect(result).toBe(false);
+        expect(mockRepository.delete).toHaveBeenCalledWith(
+          expect.objectContaining({ userId: 1, deviceTokenHash: expect.any(String) }),
+        );
+      });
+
+      it('is refused when the device was trusted before the password was changed', async () => {
+        mockRepository.findOne.mockResolvedValue(liveDevice());
+
+        const result = await service.isDeviceTrusted('device-token', 1, {
+          passwordChangedAt: new Date(Date.now() - HOUR),
+        });
+
+        expect(result).toBe(false);
+      });
+
+      it('is kept when the device was trusted after both', async () => {
+        mockRepository.findOne.mockResolvedValue(liveDevice());
+
+        const result = await service.isDeviceTrusted('device-token', 1, {
+          passwordChangedAt: new Date(Date.now() - 48 * HOUR),
+          mfaEnforcedAt: new Date(Date.now() - 36 * HOUR),
+        });
+
+        expect(result).toBe(true);
+        expect(mockRepository.delete).not.toHaveBeenCalled();
+      });
+
+      it('is kept when the account has neither timestamp (social-only, MFA never enrolled)', async () => {
+        mockRepository.findOne.mockResolvedValue(liveDevice());
+
+        await expect(
+          service.isDeviceTrusted('device-token', 1, { passwordChangedAt: null, mfaEnforcedAt: null }),
+        ).resolves.toBe(true);
+      });
+
+      it('allows for clock difference when trust and enrolment happen in the same request', async () => {
+        // Trusted by the database clock a moment "before" the application clock set mfaEnforcedAt
+        mockRepository.findOne.mockResolvedValue({ ...liveDevice(), createdAt: new Date(Date.now() - 1000) });
+
+        await expect(service.isDeviceTrusted('device-token', 1, { mfaEnforcedAt: new Date() })).resolves.toBe(true);
+      });
+
+      it('accepts timestamps as strings, as some drivers return them', async () => {
+        mockRepository.findOne.mockResolvedValue(liveDevice());
+
+        await expect(
+          service.isDeviceTrusted('device-token', 1, { mfaEnforcedAt: new Date(Date.now() - HOUR).toISOString() }),
+        ).resolves.toBe(false);
+      });
+
+      it('applies no such check when the caller passes no account state', async () => {
+        mockRepository.findOne.mockResolvedValue(liveDevice());
+
+        await expect(service.isDeviceTrusted('device-token', 1)).resolves.toBe(true);
+      });
+
+      it('validateDeviceToken passes the account state through', async () => {
+        mockRepository.findOne.mockResolvedValue(liveDevice());
+
+        const result = await service.validateDeviceToken('device-token', 1, {
+          mfaEnforcedAt: new Date(Date.now() - HOUR),
+        });
+
+        expect(result.isValid).toBe(false);
+      });
     });
 
     it('should return true when device is trusted and not expired', async () => {

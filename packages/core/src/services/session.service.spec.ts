@@ -1359,6 +1359,83 @@ describe('SessionService', () => {
   // Distributed Locking
   // ============================================================================
 
+  describe('rememberRotation / findRotationResult', () => {
+    const oldToken = 'old.refresh.token';
+    const tokens = {
+      accessToken: 'new-access',
+      refreshToken: 'new-refresh',
+      accessTokenExpiresAt: 1,
+      refreshTokenExpiresAt: 2,
+    };
+    /** An in-memory stand-in for the storage adapter's get/set. */
+    const useInMemoryStore = (): Map<string, { value: string; ttl?: number }> => {
+      const store = new Map<string, { value: string; ttl?: number }>();
+      mockStorageAdapter.set.mockImplementation(async (key: string, value: string, ttl?: number) => {
+        store.set(key, { value, ttl });
+        return value;
+      });
+      mockStorageAdapter.get.mockImplementation(async (key: string) => store.get(key)?.value ?? null);
+      return store;
+    };
+
+    it('returns the remembered tokens to whoever presents the old token', async () => {
+      useInMemoryStore();
+
+      await service.rememberRotation(oldToken, tokens, 30);
+
+      await expect(service.findRotationResult(oldToken)).resolves.toEqual(tokens);
+    });
+
+    it('keeps the record only for the grace period', async () => {
+      const store = useInMemoryStore();
+
+      await service.rememberRotation(oldToken, tokens, 30);
+
+      expect([...store.values()][0].ttl).toBe(30);
+    });
+
+    it('stores nothing readable: neither the old token nor the new ones', async () => {
+      const store = useInMemoryStore();
+
+      await service.rememberRotation(oldToken, tokens, 30);
+
+      const [[key, entry]] = [...store.entries()];
+      expect(key).not.toContain(oldToken);
+      expect(entry.value).not.toContain('new-access');
+      expect(entry.value).not.toContain('new-refresh');
+    });
+
+    it('cannot be read with a different token, even one that lands on the same key', async () => {
+      const store = useInMemoryStore();
+      await service.rememberRotation(oldToken, tokens, 30);
+      // Copy the sealed entry under the key another token would look up
+      const sealed = [...store.values()][0];
+      await service.rememberRotation('another.refresh.token', { other: true }, 30);
+      const otherKey = [...store.keys()][1];
+      store.set(otherKey, sealed);
+
+      await expect(service.findRotationResult('another.refresh.token')).resolves.toBeNull();
+    });
+
+    it('returns null when there is no record', async () => {
+      mockStorageAdapter.get.mockResolvedValue(null);
+
+      await expect(service.findRotationResult(oldToken)).resolves.toBeNull();
+    });
+
+    it('returns null for a corrupt record instead of throwing', async () => {
+      mockStorageAdapter.get.mockResolvedValue('not-a-sealed-entry');
+
+      await expect(service.findRotationResult(oldToken)).resolves.toBeNull();
+    });
+
+    it('stores nothing when the grace period is zero', async () => {
+      await service.rememberRotation(oldToken, tokens, 0);
+
+      expect(mockStorageAdapter.set).not.toHaveBeenCalled();
+    });
+  });
+
   describe('acquireRefreshLock', () => {
     it('should acquire lock if not exists', async () => {
       const lockKey = 'session-refresh:123';

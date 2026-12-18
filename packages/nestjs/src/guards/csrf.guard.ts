@@ -1,4 +1,4 @@
-import { Injectable, CanActivate, ExecutionContext, Inject, Logger } from '@nestjs/common';
+import { Injectable, CanActivate, ExecutionContext, Inject, Logger, Optional } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import {
   NAuthConfig,
@@ -11,6 +11,7 @@ import {
 import { IS_PUBLIC_KEY } from '../decorators/public.decorator';
 import { TOKEN_DELIVERY_KEY, RouteDelivery } from '../decorators/token-delivery.decorator';
 import { CsrfService } from '../services/csrf.service';
+import { TokenDeliveryHttpService } from '../services/token-delivery-http.service';
 
 /**
  * CSRF Guard
@@ -19,6 +20,8 @@ import { CsrfService } from '../services/csrf.service';
  * CSRF protection prevents Cross-Site Request Forgery attacks.
  *
  * Security Rules:
+ * - On by default: enforced with the default cookie and header names even when the application
+ *   has no `security.csrf` block. Off only when `security.csrf.enabled` is `false`
  * - Only enforces for cookie-based token delivery (cookies or hybrid with web origins)
  * - Skips safe HTTP methods (GET, HEAD, OPTIONS)
  * - Skips excluded paths from configuration
@@ -42,6 +45,8 @@ export class CsrfGuard implements CanActivate {
     private readonly config: NAuthConfig,
     private readonly csrfService: CsrfService,
     private readonly reflector: Reflector,
+    @Optional()
+    private readonly tokenDelivery?: TokenDeliveryHttpService,
   ) {}
 
   canActivate(context: ExecutionContext): boolean {
@@ -53,13 +58,18 @@ export class CsrfGuard implements CanActivate {
     const request = context.switchToHttp().getRequest();
     const csrfConfig = this.config.security?.csrf;
 
-    // Skip if CSRF config is not provided
-    if (!csrfConfig) {
+    // Protection is on by default. A missing `security.csrf` block means "use the defaults",
+    // not "off": skipping here left every cookie-mode application that never wrote the block
+    // with no CSRF check at all. Only an explicit `enabled: false` turns it off.
+    if (!this.csrfService.isEnabled()) {
       return true;
     }
 
     // Skip for safe HTTP methods (GET, HEAD, OPTIONS)
     if (['GET', 'HEAD', 'OPTIONS'].includes(request.method)) {
+      if (request.method !== 'OPTIONS') {
+        this.issueTokenIfMissing(context);
+      }
       return true;
     }
 
@@ -73,7 +83,7 @@ export class CsrfGuard implements CanActivate {
     }
 
     // Skip excluded paths
-    if (csrfConfig.excludedPaths?.some((path) => request.url.startsWith(path))) {
+    if (csrfConfig?.excludedPaths?.some((path) => request.url.startsWith(path))) {
       return true;
     }
 
@@ -157,5 +167,27 @@ export class CsrfGuard implements CanActivate {
     }
 
     return true;
+  }
+
+  /**
+   * Hand a cookie-authenticated browser a CSRF cookie on a safe request when it has none.
+   *
+   * Login and refresh are what normally issue it. Without this, a browser that signed in before
+   * CSRF was enforced would have its writes refused until the access token expired and it
+   * refreshed. Best effort: a response that cannot set cookies must not fail a read.
+   *
+   * @param context - The current execution context
+   */
+  private issueTokenIfMissing(context: ExecutionContext): void {
+    if (!this.tokenDelivery) {
+      return;
+    }
+    try {
+      const http = context.switchToHttp();
+      this.tokenDelivery.ensureCsrfCookie(http.getRequest(), http.getResponse());
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Unknown error';
+      this.logger.debug(`Could not issue a CSRF cookie on a safe request: ${message}`);
+    }
   }
 }

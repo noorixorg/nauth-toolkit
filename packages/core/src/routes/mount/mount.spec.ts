@@ -8,7 +8,7 @@
 
 import { registerNAuthExpressRoutes, ExpressMountInstance } from './express';
 import { registerNAuthFastifyRoutes, FastifyMountInstance } from './fastify';
-import { buildRouteInput, runRoute } from './run-route';
+import { buildRouteInput, resolveRouteDelivery, runRoute } from './run-route';
 import { NAuthConfig } from '../../interfaces/config.interface';
 import { AUTH_ROUTES_MANIFEST } from '../auth-routes.manifest';
 import { AnyNAuthRouteDefinition } from '../route-manifest.types';
@@ -243,7 +243,7 @@ describe('runRoute', () => {
   it('falls back to the configured refresh cookie name, not a hardcoded one', async () => {
     const refresh = AUTH_ROUTES_MANIFEST.find((r) => r.key === 'refresh') as AnyNAuthRouteDefinition;
     const refreshToken = jest.fn().mockResolvedValue({ accessToken: 'a', refreshToken: 'b' });
-    const config = { tokenDelivery: { cookieNamePrefix: 'myapp_' } } as NAuthConfig;
+    const config = { tokenDelivery: { method: 'cookies', cookieNamePrefix: 'myapp_' } } as NAuthConfig;
 
     await runRoute(
       refresh,
@@ -254,5 +254,104 @@ describe('runRoute', () => {
 
     // Hardcoding 'nauth_refresh_token' is the bug this route exists to fix.
     expect(refreshToken).toHaveBeenCalledWith(expect.objectContaining({ refreshToken: 'from-cookie' }));
+  });
+
+  describe('refresh: the httpOnly cookie is only read when tokens go back as cookies', () => {
+    const refresh = AUTH_ROUTES_MANIFEST.find((r) => r.key === 'refresh') as AnyNAuthRouteDefinition;
+    const hybrid = {
+      tokenDelivery: {
+        method: 'hybrid',
+        hybridPolicy: { webOrigins: ['https://app.example.com'], nativeOrigins: ['capacitor://localhost'] },
+      },
+    } as NAuthConfig;
+    const run = async (config: NAuthConfig, request: Record<string, unknown>): Promise<jest.Mock> => {
+      const refreshToken = jest.fn().mockResolvedValue({ accessToken: 'a', refreshToken: 'b' });
+      await runRoute(
+        refresh,
+        { body: {}, cookies: { nauth_refresh_token: 'from-cookie' }, ...request },
+        { authService: { refreshToken } } as never,
+        config,
+      );
+      return refreshToken;
+    };
+    // The route refuses by itself and never reaches the service, whose failure path clears the
+    // browser's auth cookies: a route that did not read them must not be able to wipe them.
+    const expectRefusedBeforeTheService = async (
+      config: NAuthConfig,
+      request: Record<string, unknown>,
+    ): Promise<void> => {
+      const refreshToken = jest.fn();
+      await expect(
+        runRoute(
+          refresh,
+          { body: {}, cookies: { nauth_refresh_token: 'from-cookie' }, ...request },
+          { authService: { refreshToken } } as never,
+          config,
+        ),
+      ).rejects.toMatchObject({ code: 'AUTH_TOKEN_INVALID', message: 'Refresh token is required' });
+      expect(refreshToken).not.toHaveBeenCalled();
+    };
+
+    it('ignores the cookie on a mount pinned to JSON delivery', async () => {
+      // Otherwise script on the page could POST here with credentials and read the tokens
+      await expectRefusedBeforeTheService(hybrid, { delivery: 'json', origin: 'https://app.example.com' });
+    });
+
+    it('still takes a refresh token sent in the body on a JSON mount', async () => {
+      const refreshToken = await run(hybrid, { delivery: 'json', body: { refreshToken: 'from-body-token' } });
+
+      expect(refreshToken).toHaveBeenCalledWith(expect.objectContaining({ refreshToken: 'from-body-token' }));
+    });
+
+    it('reads the cookie on a mount pinned to cookie delivery', async () => {
+      const refreshToken = await run(hybrid, { delivery: 'cookies' });
+
+      expect(refreshToken).toHaveBeenCalledWith(expect.objectContaining({ refreshToken: 'from-cookie' }));
+    });
+
+    it('reads the cookie for a web origin when the route is not pinned', async () => {
+      const refreshToken = await run(hybrid, { origin: 'https://app.example.com' });
+
+      expect(refreshToken).toHaveBeenCalledWith(expect.objectContaining({ refreshToken: 'from-cookie' }));
+    });
+
+    it('ignores the cookie for a native origin when the route is not pinned', async () => {
+      await expectRefusedBeforeTheService(hybrid, { origin: 'capacitor://localhost' });
+    });
+
+    it('ignores the cookie when the app delivers tokens as JSON only', async () => {
+      await expectRefusedBeforeTheService({ tokenDelivery: { method: 'json' } } as NAuthConfig, {});
+    });
+  });
+});
+
+describe('resolveRouteDelivery', () => {
+  const hybrid = {
+    tokenDelivery: { method: 'hybrid', hybridPolicy: { nativeOrigins: ['capacitor://localhost'] } },
+  } as NAuthConfig;
+
+  it('follows the configured method when nothing is pinned', () => {
+    expect(resolveRouteDelivery({ tokenDelivery: { method: 'cookies' } } as NAuthConfig, {})).toBe('cookies');
+    expect(resolveRouteDelivery({ tokenDelivery: { method: 'json' } } as NAuthConfig, {})).toBe('json');
+    expect(resolveRouteDelivery({} as NAuthConfig, {})).toBe('json');
+  });
+
+  it('a pinned route wins even over a fixed method, as it does when the response is written', () => {
+    // Express and Fastify honour such a pin with a warning unless strictOverrides is set, so
+    // the tokens really do go out in the body and the cookie must not be read.
+    const cookiesOnly = { tokenDelivery: { method: 'cookies' } } as NAuthConfig;
+
+    expect(resolveRouteDelivery(cookiesOnly, { delivery: 'json' })).toBe('json');
+  });
+
+  it('in hybrid, a pinned route wins over the origin', () => {
+    expect(resolveRouteDelivery(hybrid, { delivery: 'json', origin: 'https://app.example.com' })).toBe('json');
+    expect(resolveRouteDelivery(hybrid, { delivery: 'cookies', origin: 'capacitor://localhost' })).toBe('cookies');
+  });
+
+  it('in hybrid without a pin, the origin decides and unknown origins are treated as web', () => {
+    expect(resolveRouteDelivery(hybrid, { origin: 'capacitor://localhost' })).toBe('json');
+    expect(resolveRouteDelivery(hybrid, { origin: 'https://anything.example' })).toBe('cookies');
+    expect(resolveRouteDelivery(hybrid, {})).toBe('cookies');
   });
 });

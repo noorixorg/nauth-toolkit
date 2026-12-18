@@ -37,6 +37,7 @@ import { SetMustChangePasswordDTO } from '../dto/set-must-change-password.dto';
 import { SetMustChangePasswordResponseDTO } from '../dto/set-must-change-password-response.dto';
 import { UserResponseDTO } from '../dto/user-response.dto';
 import { ensureValidatedDto } from '../utils/dto-validator';
+import { writeAsLiveCaller } from './caller-liveness';
 import { AuthServiceInternalHelpers } from './auth-service-internal-helpers';
 
 /**
@@ -736,8 +737,12 @@ export class UserService {
       updateFields.metadata = mergedMetadata;
     }
 
-    // Update user in database - use internal id for update query
-    await this.userRepository.update(user.id, updateFields as Record<string, unknown>);
+    // Update user in database - use internal id for update query.
+    // A change of email or phone decides where sign-in and reset codes go, so it only takes
+    // effect if the caller is still signed in when it is written.
+    await writeAsLiveCaller(this.userRepository, (scope) =>
+      scope(this.userRepository).update(user.id, updateFields as Record<string, unknown>),
+    );
 
     // Fetch updated user - use internal id
     const updatedUser = (await this.userRepository.findOne({ where: { id: user.id } })) as IUser | null;

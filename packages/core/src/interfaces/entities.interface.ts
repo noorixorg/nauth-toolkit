@@ -143,6 +143,8 @@ export interface IVerificationToken {
   usedAt: Date | null;
   ipAddress: string | null;
   userAgent: string | null;
+  /** Free-form data; holds a hash of the address a code was sent to */
+  metadata?: Record<string, unknown> | null;
   createdAt: Date;
   // Helper methods (if entity implements them)
   isExpired?: () => boolean;

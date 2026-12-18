@@ -42,6 +42,24 @@ describe('createFindAccount', () => {
     expect(account).toBeUndefined();
   });
 
+  it('does not resolve a user an administrator disabled (permanent lock)', async () => {
+    // disableUser sets isLocked with no lockedUntil; it does not touch isActive
+    const account = await createFindAccount(repoFor(makeUser({ isLocked: true, lockedUntil: null })))({}, 'sub-uuid');
+    expect(account).toBeUndefined();
+  });
+
+  it('does not resolve a user under a lock that has not expired yet', async () => {
+    const lockedUntil = new Date(Date.now() + 60_000);
+    const account = await createFindAccount(repoFor(makeUser({ isLocked: true, lockedUntil })))({}, 'sub-uuid');
+    expect(account).toBeUndefined();
+  });
+
+  it('resolves a user whose temporary lock has expired', async () => {
+    const lockedUntil = new Date(Date.now() - 60_000);
+    const account = await createFindAccount(repoFor(makeUser({ isLocked: true, lockedUntil })))({}, 'sub-uuid');
+    expect(account?.accountId).toBe('sub-uuid');
+  });
+
   it('releases only sub for the openid scope', async () => {
     const account = await createFindAccount(repoFor(makeUser()))({}, 'sub-uuid');
     await expect(account?.claims('id_token', 'openid')).resolves.toEqual({ sub: 'sub-uuid' });

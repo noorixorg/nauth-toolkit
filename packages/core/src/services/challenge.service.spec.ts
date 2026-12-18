@@ -67,6 +67,7 @@ describe('ChallengeService', () => {
       delete: jest.fn(),
       findOne: jest.fn(),
       increment: jest.fn().mockResolvedValue(undefined),
+      update: jest.fn().mockResolvedValue({ affected: 1 }),
       createQueryBuilder: jest.fn(() => mockQueryBuilder),
     } as any;
 
@@ -914,8 +915,30 @@ describe('ChallengeService', () => {
 
       expect(result.isCompleted).toBe(true);
       expect(result.completedAt).toBeDefined();
-      expect(mockChallengeSessionRepository.save).toHaveBeenCalled();
+      expect(mockChallengeSessionRepository.update).toHaveBeenCalledWith(
+        { id: validSession.id, isCompleted: false },
+        { isCompleted: true, completedAt: (expect as any).any(Date) },
+      );
       expect(mockLogger.log).toHaveBeenCalled();
+    });
+
+    it('refuses a session that was removed or completed after it was read, and does not write it back', async () => {
+      // Saving the copy that was read would re-create a session deleted by an account claim
+      const validSession = {
+        ...mockChallengeSession,
+        expiresAt: new Date(Date.now() + 60000),
+      };
+      mockChallengeSessionRepository.findOne.mockResolvedValue(validSession as any);
+      (mockChallengeSessionRepository.update as jest.Mock).mockResolvedValueOnce({ affected: 0 });
+
+      await expect(
+        service.validateAndConsumeSession('session-token-123', AuthChallenge.VERIFY_EMAIL),
+      ).rejects.toMatchObject({ code: AuthErrorCode.CHALLENGE_INVALID });
+
+      expect(mockChallengeSessionRepository.save).not.toHaveBeenCalled();
+      expect(mockAuditService.recordEvent).not.toHaveBeenCalledWith(
+        (expect as any).objectContaining({ eventType: AuthAuditEventType.CHALLENGE_COMPLETED }),
+      );
     });
 
     it('should record audit event on session completion', async () => {

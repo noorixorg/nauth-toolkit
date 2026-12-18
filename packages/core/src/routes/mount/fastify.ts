@@ -54,6 +54,7 @@ interface FastifyReq {
   query?: Record<string, unknown>;
   params?: Record<string, string>;
   cookies?: Record<string, string | undefined>;
+  headers?: Record<string, unknown>;
 }
 
 /** Minimal Fastify reply shape the mount writes. */
@@ -174,7 +175,14 @@ export function registerNAuthFastifyRoutes(
         try {
           const result = await runRoute(
             route,
-            { body: req.body, query: req.query, params: req.params, cookies: req.cookies },
+            {
+              body: req.body,
+              query: req.query,
+              params: req.params,
+              cookies: req.cookies,
+              delivery: route.delivery ?? mount.delivery,
+              origin: typeof req.headers?.origin === 'string' ? req.headers.origin : undefined,
+            },
             services,
             instance.config,
           );

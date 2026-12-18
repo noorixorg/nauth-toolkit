@@ -86,6 +86,18 @@ describe('ApiKeyHandler', () => {
       expect(next).toHaveBeenCalledTimes(1);
     });
 
+    it('records which key authenticated the request, so a credential write can confirm it is still active', async () => {
+      apiKeyService.validateKey.mockResolvedValue({ keyId: KEY_ID, sub: SUB });
+      let seen: string | undefined;
+      next.mockImplementation(async () => {
+        seen = ContextStorage.get<string>('CURRENT_API_KEY');
+      });
+
+      await run(build(), makeReq({ key: 'good' }));
+
+      expect(seen).toBe(KEY_ID);
+    });
+
     it('throws on an invalid key (no fallback)', async () => {
       apiKeyService.validateKey.mockRejectedValue(new NAuthException(AuthErrorCode.API_KEY_INVALID, 'bad'));
       await expect(run(build(), makeReq({ key: 'bad' }))).rejects.toMatchObject({

@@ -386,9 +386,8 @@ export class SMSMFAProviderService extends BaseMFAProviderService {
       const errorMessage = error instanceof Error ? error.message : String(error);
       const errorCode =
         (error && typeof error === 'object' && 'code' in error ? String(error.code) : undefined) || 'UNKNOWN';
-      this.logger?.warn?.(
-        `SMS code verification failed for user: ${user.sub}, code: ${smsCode}, error: ${errorCode} - ${errorMessage}`,
-      );
+      // SECURITY: never log the submitted code. It may be the live one.
+      this.logger?.warn?.(`SMS code verification failed for user: ${user.sub}, error: ${errorCode} - ${errorMessage}`);
       return false;
     }
   }

@@ -302,14 +302,12 @@ describe('SocialAuthService', () => {
 
       await runAs(mockUser, () => service.unlinkSocialAccount({ provider: 'google' }));
 
-      // updateUserSocialFlags uses save() instead of update()
-      expect(mockUserRepository.findOne).toHaveBeenCalledWith({ where: { id: 1 } });
-      expect(mockUserRepository.save).toHaveBeenCalledWith(
-        expect.objectContaining({
-          hasSocialAuth: false,
-          socialProviders: null,
-        }),
+      // Only these two columns are written: saving the whole user row would write back a stale copy
+      expect(mockUserRepository.update).toHaveBeenCalledWith(
+        { id: 1 },
+        { hasSocialAuth: false, socialProviders: null },
       );
+      expect(mockUserRepository.save).not.toHaveBeenCalled();
     });
 
     it('should update user social flags when other accounts remain', async () => {
@@ -321,14 +319,12 @@ describe('SocialAuthService', () => {
 
       await runAs(mockUser, () => service.unlinkSocialAccount({ provider: 'google' }));
 
-      // updateUserSocialFlags uses save() instead of update()
-      expect(mockUserRepository.findOne).toHaveBeenCalledWith({ where: { id: 1 } });
-      expect(mockUserRepository.save).toHaveBeenCalledWith(
-        expect.objectContaining({
-          hasSocialAuth: true,
-          socialProviders: ['apple'],
-        }),
+      // Only these two columns are written: saving the whole user row would write back a stale copy
+      expect(mockUserRepository.update).toHaveBeenCalledWith(
+        { id: 1 },
+        { hasSocialAuth: true, socialProviders: ['apple'] },
       );
+      expect(mockUserRepository.save).not.toHaveBeenCalled();
     });
 
     it('should handle unlink for different providers', async () => {
@@ -526,13 +522,12 @@ describe('SocialAuthService', () => {
       // Access private method through type assertion
       await (service as any).updateUserSocialFlags(1);
 
-      expect(mockUserRepository.findOne).toHaveBeenCalledWith({ where: { id: 1 } });
-      expect(mockUserRepository.save).toHaveBeenCalledWith(
-        expect.objectContaining({
-          hasSocialAuth: true,
-          socialProviders: ['google'],
-        }),
+      // Only these two columns are written: saving the whole user row would write back a stale copy
+      expect(mockUserRepository.update).toHaveBeenCalledWith(
+        { id: 1 },
+        { hasSocialAuth: true, socialProviders: ['google'] },
       );
+      expect(mockUserRepository.save).not.toHaveBeenCalled();
     });
 
     it('should update user flags when no social accounts remain', async () => {
@@ -541,13 +536,12 @@ describe('SocialAuthService', () => {
 
       await (service as any).updateUserSocialFlags(1);
 
-      expect(mockUserRepository.findOne).toHaveBeenCalledWith({ where: { id: 1 } });
-      expect(mockUserRepository.save).toHaveBeenCalledWith(
-        expect.objectContaining({
-          hasSocialAuth: false,
-          socialProviders: null,
-        }),
+      // Only these two columns are written: saving the whole user row would write back a stale copy
+      expect(mockUserRepository.update).toHaveBeenCalledWith(
+        { id: 1 },
+        { hasSocialAuth: false, socialProviders: null },
       );
+      expect(mockUserRepository.save).not.toHaveBeenCalled();
     });
 
     it('should handle multiple social providers', async () => {
@@ -560,13 +554,12 @@ describe('SocialAuthService', () => {
 
       await (service as any).updateUserSocialFlags(1);
 
-      expect(mockUserRepository.findOne).toHaveBeenCalledWith({ where: { id: 1 } });
-      expect(mockUserRepository.save).toHaveBeenCalledWith(
-        expect.objectContaining({
-          hasSocialAuth: true,
-          socialProviders: ['google', 'apple'],
-        }),
+      // Only these two columns are written: saving the whole user row would write back a stale copy
+      expect(mockUserRepository.update).toHaveBeenCalledWith(
+        { id: 1 },
+        { hasSocialAuth: true, socialProviders: ['google', 'apple'] },
       );
+      expect(mockUserRepository.save).not.toHaveBeenCalled();
     });
 
     it('should handle null user id in social account', async () => {
@@ -577,13 +570,12 @@ describe('SocialAuthService', () => {
       await (service as any).updateUserSocialFlags(1);
 
       // Should still update with the providers found
-      expect(mockUserRepository.findOne).toHaveBeenCalledWith({ where: { id: 1 } });
-      expect(mockUserRepository.save).toHaveBeenCalledWith(
-        expect.objectContaining({
-          hasSocialAuth: true,
-          socialProviders: ['google'],
-        }),
+      // Only these two columns are written: saving the whole user row would write back a stale copy
+      expect(mockUserRepository.update).toHaveBeenCalledWith(
+        { id: 1 },
+        { hasSocialAuth: true, socialProviders: ['google'] },
       );
+      expect(mockUserRepository.save).not.toHaveBeenCalled();
     });
 
     it('should handle empty social accounts array', async () => {
@@ -592,13 +584,12 @@ describe('SocialAuthService', () => {
 
       await (service as any).updateUserSocialFlags(1);
 
-      expect(mockUserRepository.findOne).toHaveBeenCalledWith({ where: { id: 1 } });
-      expect(mockUserRepository.save).toHaveBeenCalledWith(
-        expect.objectContaining({
-          hasSocialAuth: false,
-          socialProviders: null,
-        }),
+      // Only these two columns are written: saving the whole user row would write back a stale copy
+      expect(mockUserRepository.update).toHaveBeenCalledWith(
+        { id: 1 },
+        { hasSocialAuth: false, socialProviders: null },
       );
+      expect(mockUserRepository.save).not.toHaveBeenCalled();
     });
   });
 
@@ -650,6 +641,31 @@ describe('SocialAuthService', () => {
   });
 
   describe('createOrUpdateSocialAccount', () => {
+    it('accepts a link that a parallel login by the same user saved first', async () => {
+      mockSocialAccountRepository.findOne
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce({ id: 5, userId: 1 } as any);
+      mockSocialAccountRepository.create.mockReturnValue({} as any);
+      mockSocialAccountRepository.save.mockRejectedValueOnce(new Error('duplicate key value'));
+      mockSocialAccountRepository.find.mockResolvedValue([]);
+
+      await expect(service.createOrUpdateSocialAccount(1, 'google', 'g-1', 'a@example.com')).resolves.toBeUndefined();
+
+      expect(mockSocialAccountRepository.findOne).toHaveBeenLastCalledWith({
+        where: { userId: 1, provider: 'google', providerId: 'g-1' },
+      });
+    });
+
+    it('still fails when the link was not saved, or belongs to another user', async () => {
+      mockSocialAccountRepository.findOne.mockResolvedValue(null);
+      mockSocialAccountRepository.create.mockReturnValue({} as any);
+      mockSocialAccountRepository.save.mockRejectedValueOnce(new Error('duplicate key value'));
+
+      await expect(service.createOrUpdateSocialAccount(1, 'google', 'g-1', 'a@example.com')).rejects.toThrow(
+        'duplicate key value',
+      );
+    });
+
     it('should create new social account when not exists', async () => {
       mockSocialAccountRepository.findOne.mockResolvedValue(null);
       const createdAccount = { ...mockSocialAccount };
@@ -670,7 +686,10 @@ describe('SocialAuthService', () => {
         metadata: { raw: 'data' },
       });
       expect(mockSocialAccountRepository.save).toHaveBeenCalled();
-      expect(mockUserRepository.save).toHaveBeenCalled(); // Flags updated
+      expect(mockUserRepository.update).toHaveBeenCalledWith(
+        { id: 1 },
+        { hasSocialAuth: true, socialProviders: ['google'] },
+      ); // Flags updated
     });
 
     it('should update existing social account', async () => {
@@ -682,11 +701,16 @@ describe('SocialAuthService', () => {
 
       await service.createOrUpdateSocialAccount(1, 'google', 'google-123', 'updated@gmail.com', { new: 'data' });
 
-      expect(existingAccount.providerEmail).toBe('updated@gmail.com');
-      expect(existingAccount.lastUsedAt).toBeInstanceOf(Date);
-      expect(existingAccount.metadata).toEqual({ new: 'data' });
-      expect(mockSocialAccountRepository.save).toHaveBeenCalledWith(existingAccount);
-      expect(mockUserRepository.save).toHaveBeenCalled(); // Flags updated
+      expect(mockSocialAccountRepository.update).toHaveBeenCalledWith(
+        { id: existingAccount.id },
+        { providerEmail: 'updated@gmail.com', lastUsedAt: (expect as any).any(Date), metadata: { new: 'data' } },
+      );
+      // Saving the copy that was read would re-create a link removed in between
+      expect(mockSocialAccountRepository.save).not.toHaveBeenCalled();
+      expect(mockUserRepository.update).toHaveBeenCalledWith(
+        { id: 1 },
+        { hasSocialAuth: true, socialProviders: ['google'] },
+      ); // Flags updated
     });
 
     it('should handle null providerEmail', async () => {
@@ -736,7 +760,93 @@ describe('SocialAuthService', () => {
       await service.createOrUpdateSocialAccount(1, 'google', 'google-123', 'user@gmail.com', undefined);
 
       // lastUsedAt should be updated to current time
-      expect(existingAccount.lastUsedAt.getTime()).toBeGreaterThan(beforeUpdate);
+      const written = mockSocialAccountRepository.update.mock.calls[0][1] as { lastUsedAt: Date };
+      expect(written.lastUsedAt.getTime()).toBeGreaterThan(beforeUpdate);
+    });
+
+    it("does not fall back to the parallel-login recovery inside a caller's transaction", async () => {
+      // A failed insert aborts the transaction, so the lookup that follows could not run
+      mockSocialAccountRepository.findOne.mockResolvedValue(null);
+      mockSocialAccountRepository.create.mockReturnValue({} as any);
+      mockSocialAccountRepository.save.mockRejectedValueOnce(new Error('duplicate key value'));
+      const scope = ((repository: unknown) => repository) as any;
+
+      await expect(
+        service.createOrUpdateSocialAccount(1, 'google', 'g-1', 'a@example.com', undefined, scope),
+      ).rejects.toThrow('duplicate key value');
+      expect(mockSocialAccountRepository.findOne).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('touchSocialAccount', () => {
+    it('refreshes exactly the link the sign-in came through and reports that it is still there', async () => {
+      mockSocialAccountRepository.find.mockResolvedValue([mockSocialAccount] as any);
+
+      const stillLinked = await service.touchSocialAccount(1, 'google', 'google-123', 'user@gmail.com', {
+        raw: 'data',
+      });
+
+      expect(stillLinked).toBe(true);
+      // The user's provider flags are recomputed from the links that exist
+      expect(mockUserRepository.update).toHaveBeenCalledWith(
+        { id: 1 },
+        { hasSocialAuth: true, socialProviders: ['google'] },
+      );
+      expect(mockSocialAccountRepository.update).toHaveBeenCalledWith(
+        { userId: 1, provider: 'google', providerId: 'google-123' },
+        { providerEmail: 'user@gmail.com', lastUsedAt: (expect as any).any(Date), metadata: { raw: 'data' } },
+      );
+    });
+
+    it('reports a link that has been removed, and never creates one', async () => {
+      mockSocialAccountRepository.update.mockResolvedValueOnce({ affected: 0 } as any);
+
+      expect(await service.touchSocialAccount(1, 'google', 'google-123', 'user@gmail.com')).toBe(false);
+      expect(mockUserRepository.update).not.toHaveBeenCalled();
+      expect(mockSocialAccountRepository.save).not.toHaveBeenCalled();
+      expect(mockSocialAccountRepository.create).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('isStillLinked', () => {
+    it('reads the user row under a lock before the link, so it waits for a claim in progress', async () => {
+      const userRepo = { findOne: jest.fn().mockResolvedValue({ id: 1 }) };
+      const linkRepo = { findOne: jest.fn().mockResolvedValue({ id: 9 }) };
+      (mockUserRepository as any).target = 'User';
+      (mockSocialAccountRepository as any).target = 'SocialAccount';
+      (mockUserRepository as any).manager = {
+        transaction: jest.fn(async (work: (trx: unknown) => Promise<boolean>) =>
+          work({ getRepository: (target: string) => (target === 'User' ? userRepo : linkRepo) }),
+        ),
+      };
+
+      expect(await service.isStillLinked(1, 'google', 'google-123')).toBe(true);
+
+      expect(userRepo.findOne).toHaveBeenCalledWith(
+        (expect as any).objectContaining({ where: { id: 1 }, lock: { mode: 'pessimistic_read' } }),
+      );
+      expect(linkRepo.findOne).toHaveBeenCalledWith(
+        (expect as any).objectContaining({
+          where: { userId: 1, provider: 'google', providerId: 'google-123' },
+          lock: { mode: 'pessimistic_read' },
+        }),
+      );
+      expect(userRepo.findOne.mock.invocationCallOrder[0]).toBeLessThan(linkRepo.findOne.mock.invocationCallOrder[0]);
+    });
+
+    it('is false once the link has been removed', async () => {
+      (mockUserRepository as any).target = 'User';
+      (mockUserRepository as any).manager = {
+        transaction: jest.fn(async (work: (trx: unknown) => Promise<boolean>) =>
+          work({
+            getRepository: (target: string) => ({
+              findOne: jest.fn().mockResolvedValue(target === 'User' ? { id: 1 } : null),
+            }),
+          }),
+        ),
+      };
+
+      expect(await service.isStillLinked(1, 'google', 'google-123')).toBe(false);
     });
   });
 

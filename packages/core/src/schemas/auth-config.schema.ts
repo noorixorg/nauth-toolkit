@@ -49,6 +49,7 @@ const refreshTokenConfigSchema = z.object({
   /** @deprecated Always enabled. Kept for backward compatibility; ignored at runtime. */
   rotation: z.boolean().optional(),
   reuseDetection: z.boolean().optional(),
+  rotationGracePeriod: z.number().int().min(0, 'rotationGracePeriod cannot be negative').optional(),
 });
 
 /**
@@ -231,6 +232,7 @@ export const sessionConfigSchema = z.object({
 export const securityConfigSchema = z.object({
   csrf: z
     .object({
+      enabled: z.boolean().optional(),
       cookieName: z.string().optional(),
       headerName: z.string().optional(),
       tokenLength: z.number().optional(),
@@ -518,6 +520,8 @@ export const mfaConfigSchema = z.object({
   requireForSocialLogin: z.boolean().optional(),
   rememberDevices: z.enum(['always', 'user_opt_in', 'never']).optional(),
   rememberDeviceDays: z.number().optional(),
+  maxAttemptsPerUser: z.number().int().min(0).optional(), // Failed MFA verifications per user per window (0 = no limit)
+  attemptWindow: z.number().int().positive().optional(), // Window in seconds for maxAttemptsPerUser
   bypassMFAForTrustedDevices: z.boolean().optional(),
   issuer: z.string().optional(),
   totp: totpConfigSchema.optional(),

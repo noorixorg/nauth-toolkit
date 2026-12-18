@@ -217,7 +217,7 @@ This operation permanently deletes all user data and cannot be undone. All assoc
 
 ### disableUser()
 
-Administrative permanent account locking. Sets permanent lock (lockedUntil=NULL) and immediately revokes all active sessions. Reuses existing rate-limit lock fields.
+Administrative permanent account locking. Sets permanent lock (lockedUntil=NULL) and immediately revokes all active sessions. While the lock is in force the user's API keys are refused and the [OpenID Connect provider](/docs/guides/oauth-provider/single-logout) issues nothing for the account. Reuses existing rate-limit lock fields.
 
 ```typescript
 async disableUser(dto: DisableUserDTO): Promise<DisableUserResponseDTO>
@@ -1352,7 +1352,7 @@ When password validation fails (only relevant for hybrid social+password account
 
 - Import social users with pre-linked social accounts
 - Create social-only users (no password) or hybrid users (social + password)
-- Email automatically verified (like normal social signup)
+- Email automatically verified (as for a social signup with a provider-verified email)
 - Bypass phone verification requirement (optional)
 - Suitable for migrating users from Cognito, Auth0, or other platforms
 - Social account (provider + providerId) must be unique
@@ -1408,7 +1408,7 @@ fastify.post(
 
 ```typescript
 // Migrate Cognito user with Google social login
-// Note: Email is automatically verified for social imports (like normal social signup)
+// Note: Email is automatically verified for social imports (as for a social signup with a provider-verified email)
 const result = await adminAuthService.signupSocial({
   email: 'user@example.com',
   provider: 'google',

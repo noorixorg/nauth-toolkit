@@ -10,6 +10,7 @@ import { NAuthException } from '../exceptions/nauth.exception';
 import { AuthErrorCode } from '../enums/error-codes.enum';
 import { AuthAuditEventType } from '../enums/auth-audit-event-type.enum';
 import { ContextStorage } from '../utils/context-storage';
+import { writeAsLiveCaller } from './caller-liveness';
 import { ensureValidatedDto } from '../utils/dto-validator';
 import { isValidIpOrCidr, ipMatchesEntry } from '../utils/ip-match';
 import { InternalAuthAuditService } from './auth-audit.service';
@@ -237,12 +238,25 @@ export class ApiKeyService {
 
     const owner = await this.userRepository.findOne({
       where: { id: key.userId },
-      select: { id: true, sub: true, isActive: true },
+      select: { id: true, sub: true, isActive: true, isLocked: true, lockedUntil: true },
     });
     if (!owner || !owner.isActive) {
       await this.audit(AuthAuditEventType.API_KEY_AUTH_FAILED, key.userId, 'FAILURE', {
         keyId: key.keyId,
         reason: 'owner_inactive',
+      });
+      throw new NAuthException(AuthErrorCode.API_KEY_INVALID, 'Invalid API key');
+    }
+
+    // An administrator disables an account by locking it (`disableUser`), which revokes its
+    // sessions. Its API keys must stop working too, or a disabled user keeps full access.
+    // A null `lockedUntil` is a permanent lock; a future one is a lock still in force.
+    const ownerLocked =
+      owner.isLocked === true && (!owner.lockedUntil || new Date(owner.lockedUntil).getTime() > Date.now());
+    if (ownerLocked) {
+      await this.audit(AuthAuditEventType.API_KEY_AUTH_FAILED, key.userId, 'FAILURE', {
+        keyId: key.keyId,
+        reason: 'owner_locked',
       });
       throw new NAuthException(AuthErrorCode.API_KEY_INVALID, 'Invalid API key');
     }
@@ -303,7 +317,12 @@ export class ApiKeyService {
       usageCount: 0,
     });
 
-    const saved = await this.apiKeyRepository.save(entity);
+    // A user's own key only takes effect if they are still signed in when it is written: a
+    // request that was already running when their sessions were revoked must not leave a
+    // long-lived credential behind.
+    const saved = createdByAdmin
+      ? await this.apiKeyRepository.save(entity)
+      : await writeAsLiveCaller(this.apiKeyRepository, (scope) => scope(this.apiKeyRepository).save(entity));
 
     await this.audit(AuthAuditEventType.API_KEY_CREATED, userId, 'SUCCESS', {
       keyId,
@@ -337,17 +356,24 @@ export class ApiKeyService {
       throw new NAuthException(AuthErrorCode.API_KEY_NOT_FOUND, 'API key not found');
     }
 
+    // Write only the columns being changed. Saving the whole row would write back the copy read
+    // above, and so re-activate a key that was revoked in between.
+    const changes: { name?: string | null; allowedIps?: string[] | null } = {};
     if (name !== undefined) {
-      key.name = name ?? null;
+      changes.name = name ?? null;
     }
     if (allowedIps !== undefined) {
       const normalized = this.normalizeAllowedIps(allowedIps);
-      key.allowedIps = normalized.length > 0 ? normalized : null;
+      changes.allowedIps = normalized.length > 0 ? normalized : null;
     }
 
-    const saved = await this.apiKeyRepository.save(key);
+    if (Object.keys(changes).length > 0) {
+      await this.apiKeyRepository.update({ id: key.id }, changes);
+    }
+
+    const updated = (await this.apiKeyRepository.findOne({ where: { id: key.id } })) ?? Object.assign(key, changes);
     await this.audit(AuthAuditEventType.API_KEY_UPDATED, userId, 'INFO', { keyId });
-    return this.toResponse(saved);
+    return this.toResponse(updated);
   }
 
   /**
@@ -359,10 +385,10 @@ export class ApiKeyService {
       throw new NAuthException(AuthErrorCode.API_KEY_NOT_FOUND, 'API key not found');
     }
     if (key.isActive) {
-      key.isActive = false;
-      key.revokedAt = new Date();
-      key.revokeReason = reason;
-      await this.apiKeyRepository.save(key);
+      await this.apiKeyRepository.update(
+        { id: key.id, isActive: true },
+        { isActive: false, revokedAt: new Date(), revokeReason: reason },
+      );
     }
     await this.audit(AuthAuditEventType.API_KEY_REVOKED, userId, 'INFO', { keyId });
     return { success: true };

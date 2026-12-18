@@ -80,7 +80,7 @@ export class AuthFlowContextBuilder {
     // Pre-compute all derived values
     // ============================================================================
 
-    const isEmailVerificationRequired = this.isEmailVerificationRequired(user, config, authMethod);
+    const isEmailVerificationRequired = this.isEmailVerificationRequired(user, config);
     const isPhoneVerificationRequired = this.isPhoneVerificationRequired(user, config, authMethod);
     const isPhoneCollectionNeeded = this.isPhoneCollectionNeeded(user, config, authMethod);
     const isMFAExempt = this.checkMFAExempt(user);
@@ -140,12 +140,14 @@ export class AuthFlowContextBuilder {
   /**
    * Check if email verification is required
    *
+   * The same rule for every sign-in method: an unverified address must be verified when the
+   * app requires verified emails. Social logins get no exemption of their own.
+   *
    * @param user - User to check
    * @param config - Auth configuration
-   * @param authMethod - Authentication method
    * @returns True if email verification is required
    */
-  private isEmailVerificationRequired(user: IUser, config: NAuthConfig, authMethod?: 'password' | 'social'): boolean {
+  private isEmailVerificationRequired(user: IUser, config: NAuthConfig): boolean {
     const verificationMethod = config.signup?.verificationMethod || 'email';
 
     // Email verification not required if verification is disabled
@@ -153,12 +155,11 @@ export class AuthFlowContextBuilder {
       return false;
     }
 
-    // Social auth users have email pre-verified by OAuth provider
-    if (authMethod === 'social') {
-      return false;
-    }
-
-    // Check if email is already verified
+    // Check if email is already verified.
+    // A social login whose provider vouched for the address created the account verified, so it
+    // stops here. One whose provider did NOT vouch for it (an unpinned Entra tenant, an
+    // unverified Google address) is unverified like any other and must prove the address:
+    // signing it in regardless let anyone register an address they do not own.
     if (user.isEmailVerified) {
       return false;
     }
@@ -337,7 +338,8 @@ export class AuthFlowContextBuilder {
     }
 
     try {
-      const validation = await this.trustedDeviceService.validateDeviceToken(deviceToken, user.id);
+      // The user is passed so trust granted before its current password or MFA enrolment is ignored
+      const validation = await this.trustedDeviceService.validateDeviceToken(deviceToken, user.id, user);
       return validation.isValid;
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : 'Unknown error';

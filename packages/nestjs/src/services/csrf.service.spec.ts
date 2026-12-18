@@ -104,6 +104,58 @@ describe('CsrfService', () => {
       expect(options.sameSite).toBe('strict');
       expect(options.path).toBe('/');
     });
+
+    it('keeps the strict defaults for anything an explicit cookieOptions leaves out', () => {
+      const configured = new CsrfService({
+        tokenDelivery: { method: 'cookies', cookieOptions: { secure: false, sameSite: 'lax', domain: '.example.com' } },
+        security: { csrf: { cookieOptions: { path: '/' } } },
+      } as NAuthConfig);
+
+      const options = configured.getCookieOptions();
+
+      expect(options.secure).toBe(true);
+      expect(options.sameSite).toBe('strict');
+      expect(options.domain).toBeUndefined();
+    });
+
+    it('follows the auth cookies when no CSRF cookie options are given', () => {
+      // A subdomain SPA can only read the cookie if it carries the same domain as the auth cookies
+      const unconfigured = new CsrfService({
+        tokenDelivery: { method: 'cookies', cookieOptions: { secure: false, sameSite: 'lax', domain: '.example.com' } },
+      } as NAuthConfig);
+
+      const options = unconfigured.getCookieOptions();
+
+      expect(options.httpOnly).toBe(false);
+      expect(options.secure).toBe(false);
+      expect(options.sameSite).toBe('lax');
+      expect(options.domain).toBe('.example.com');
+      expect(options.path).toBe('/');
+    });
+
+    it('stays secure and strict when neither the CSRF nor the auth cookies are configured', () => {
+      const options = new CsrfService({ tokenDelivery: { method: 'cookies' } } as NAuthConfig).getCookieOptions();
+
+      expect(options.secure).toBe(true);
+      expect(options.sameSite).toBe('strict');
+      expect(options.domain).toBeUndefined();
+    });
+  });
+
+  describe('isEnabled', () => {
+    it('is on when the application has no security.csrf block', () => {
+      expect(new CsrfService({ tokenDelivery: { method: 'cookies' } } as NAuthConfig).isEnabled()).toBe(true);
+    });
+
+    it('is on when the block is present without the flag', () => {
+      expect(service.isEnabled()).toBe(true);
+    });
+
+    it('is off only when enabled is explicitly false', () => {
+      const off = new CsrfService({ security: { csrf: { enabled: false } } } as NAuthConfig);
+
+      expect(off.isEnabled()).toBe(false);
+    });
   });
 
   describe('getCookieName', () => {

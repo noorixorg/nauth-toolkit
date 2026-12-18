@@ -85,6 +85,8 @@ export class ApiKeyHandler {
     req.attributes.nauthApiKeyId = result.keyId;
 
     ContextStorage.set('CURRENT_USER', user);
+    // Lets a credential write confirm this key is still active when the write lands.
+    ContextStorage.set('CURRENT_API_KEY', result.keyId);
 
     this.updateClientInfoUser(user.id, user.sub);
 

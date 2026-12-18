@@ -312,12 +312,11 @@ export class PasskeyMFAProviderService extends BaseMFAProviderService {
       );
 
       if (result.verified) {
-        // Update device counter and usage
-        const deviceEntity = device as unknown as Record<string, unknown>;
-        deviceEntity.counter = result.newCounter;
-        deviceEntity.lastUsedAt = new Date();
-        deviceEntity.usageCount = ((deviceEntity.usageCount as number) || 0) + 1;
-        await this.mfaDeviceRepository.save(deviceEntity as Record<string, unknown>);
+        // Update device counter and usage. Targeted writes: saving the copy read above would
+        // re-create a device that was removed while the passkey was being verified.
+        const deviceId = (device as unknown as { id: number }).id;
+        await this.mfaDeviceRepository.update({ id: deviceId }, { counter: result.newCounter, lastUsedAt: new Date() });
+        await this.mfaDeviceRepository.increment({ id: deviceId }, 'usageCount', 1);
 
         this.logger?.log?.(`Passkey verified successfully for user: ${user.sub}`);
         return true;

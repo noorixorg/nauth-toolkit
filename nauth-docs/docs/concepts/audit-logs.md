@@ -262,10 +262,12 @@ The `metadata` field stores event-specific details as flexible JSON:
   deviceName: 'iPhone Authenticator',
 }
 
-// Token reuse (suspicious)
+// Refresh token replayed after rotation (suspicious)
 {
-  tokenFamily: 'abc123',
-  action: 'token_family_revoked',
+  sessionId: 42,
+  tokenHash: '9f2c4e1a7b3d5f60...',
+  detectedAt: '2025-02-01T00:00:00.000Z',
+  action: 'session_revoked',
 }
 
 // Admin action on another user

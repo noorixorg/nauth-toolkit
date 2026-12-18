@@ -337,8 +337,9 @@ export class EmailMFAProviderService extends BaseMFAProviderService {
       const errorMessage = error instanceof Error ? error.message : String(error);
       const errorCode =
         (error && typeof error === 'object' && 'code' in error ? String(error.code) : undefined) || 'UNKNOWN';
+      // SECURITY: never log the submitted code. It may be the live one.
       this.logger?.warn?.(
-        `Email code verification failed for user: ${user.sub}, code: ${emailCode}, error: ${errorCode} - ${errorMessage}`,
+        `Email code verification failed for user: ${user.sub}, error: ${errorCode} - ${errorMessage}`,
       );
       return false;
     }

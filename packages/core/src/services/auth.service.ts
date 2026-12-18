@@ -1,5 +1,5 @@
-import { Repository } from 'typeorm';
-import { IUser, ISession } from '../interfaces/entities.interface';
+import { EntityManager, Repository } from 'typeorm';
+import { IUser, ISession, IChallengeSession } from '../interfaces/entities.interface';
 import {
   BaseUser,
   BaseLoginAttempt,
@@ -26,6 +26,7 @@ import { AuthAuditEventType } from '../enums/auth-audit-event-type.enum';
 import { RiskFactor } from '../enums/risk-factor.enum';
 import { MFAService } from './mfa.service';
 import { ContextStorage } from '../utils/context-storage';
+import { CHALLENGE_UNPROVEN_ACCOUNT, emailProvenInRequest, existsLocked, writeAsLiveCaller } from './caller-liveness';
 import { calculateMfaGracePeriodWindow, MfaGracePeriodWindow } from '../utils/mfa-grace-period';
 import { resolveRefreshExpiresIn } from '../utils/token-delivery-policy';
 import type { NAuthRequest } from '../platform/interfaces';
@@ -771,7 +772,14 @@ export class AuthService {
         user.lockReason = null;
         user.lockedAt = null;
         user.lockedUntil = null;
-        await this.userRepository.save(user as unknown as BaseUser);
+        // Write only the lock columns. Saving the whole entity would write back every other
+        // field as it was before the password was verified, undoing anything changed since.
+        await this.userRepository.update(user.id, {
+          isLocked: false,
+          lockReason: null,
+          lockedAt: null,
+          lockedUntil: null,
+        });
       }
     }
 
@@ -803,6 +811,7 @@ export class AuthService {
           deviceToken: clientInfo.deviceToken,
           isSocialLogin: false,
         });
+        await this.assertPasswordStillCurrent(user, dto.identifier, response);
 
         if (response.challengeName) {
           this.logger?.warn?.(
@@ -847,6 +856,10 @@ export class AuthService {
       deviceToken: clientInfo.deviceToken,
       isSocialLogin: false,
     });
+
+    // The password was checked against a row read before the (slow) hash verification.
+    // Now that a session or challenge exists for it, confirm it is still the account's password.
+    await this.assertPasswordStillCurrent(user, dto.identifier, response);
 
     // If challenge is required, record login attempt and return challenge
     if (response.challengeName) {
@@ -991,7 +1004,7 @@ export class AuthService {
       this.trustedDeviceService &&
       clientInfo.deviceToken
     ) {
-      isTrustedDevice = await this.trustedDeviceService.isDeviceTrusted(clientInfo.deviceToken, user.id);
+      isTrustedDevice = await this.trustedDeviceService.isDeviceTrusted(clientInfo.deviceToken, user.id, user);
     }
 
     // MFA bypass determination
@@ -1138,6 +1151,7 @@ export class AuthService {
     const session = atomic.session;
     const tokens = atomic.extra!;
     this.logger?.debug?.(`Session created: ${session.id}`);
+    await this.assertPasswordStillCurrent(user, dto.identifier, { accessToken: tokens.accessToken });
 
     // Update user last login info - use internal id for update
     await this.userRepository.update(user.id, {
@@ -1209,7 +1223,7 @@ export class AuthService {
 
       // Check if device is already trusted
       if (clientInfo.deviceToken) {
-        isTrusted = await this.trustedDeviceService.isDeviceTrusted(clientInfo.deviceToken, user.id);
+        isTrusted = await this.trustedDeviceService.isDeviceTrusted(clientInfo.deviceToken, user.id, user);
         if (isTrusted) {
           deviceToken = clientInfo.deviceToken; // Reuse existing token
           this.logger?.debug?.(`Device already trusted for user ${user.sub}`);
@@ -1309,6 +1323,35 @@ export class AuthService {
     // TODO: Later check if we can use classvalidator to replicate the logic of DTO validation centrally
     this.helpers.validateChallengeParams(type, responseData);
 
+    // The account as it stands now, before the handler changes it
+    const userBefore = challengeSession.user ? { ...challengeSession.user } : undefined;
+
+    // While the account's email is unproven it can be claimed at any moment. Naming it here lets
+    // what the handler writes (a new password, an MFA device) be rolled back if that happens
+    // mid-write. Answering VERIFY_EMAIL is itself what proves the email.
+    if (userBefore && !userBefore.isEmailVerified && type !== 'VERIFY_EMAIL' && ContextStorage.getStore()) {
+      ContextStorage.set(CHALLENGE_UNPROVEN_ACCOUNT, userBefore.id);
+    }
+
+    const response = await this.answerChallenge(type, challengeSession, responseData);
+    await this.assertNotClaimedMeanwhile(userBefore, type, response);
+    return response;
+  }
+
+  /**
+   * Hand a challenge response to the handler for its type.
+   *
+   * @param type - Challenge type, already checked against the session
+   * @param challengeSession - The validated challenge session
+   * @param responseData - The caller's response
+   * @returns Tokens, or the next challenge
+   * @throws {NAuthException} VALIDATION_FAILED for a challenge type that does not exist
+   */
+  private async answerChallenge(
+    type: ChallengeResponseData['type'],
+    challengeSession: IChallengeSession,
+    responseData: ChallengeResponseData,
+  ): Promise<AuthResponseDTO> {
     // Handle challenge based on type
     switch (type) {
       case 'VERIFY_EMAIL':
@@ -1564,15 +1607,20 @@ export class AuthService {
       }
     }
 
-    // Create trusted device token using session device info
-    const deviceToken = await this.trustedDeviceService.createTrustedDevice(
-      userId,
-      session.deviceName || clientInfo.deviceName,
-      session.deviceType || clientInfo.deviceType,
-      session.ipAddress || clientInfo.ipAddress,
-      session.userAgent || clientInfo.userAgent,
-      clientInfo.platform,
-      clientInfo.browser,
+    // Create trusted device token using session device info. It only takes effect if the
+    // caller is still signed in when it is written.
+    const trustedDeviceService = this.trustedDeviceService;
+    const deviceToken = await writeAsLiveCaller(this.userRepository, (scope) =>
+      trustedDeviceService.createTrustedDevice(
+        userId,
+        session.deviceName || clientInfo.deviceName,
+        session.deviceType || clientInfo.deviceType,
+        session.ipAddress || clientInfo.ipAddress,
+        session.userAgent || clientInfo.userAgent,
+        clientInfo.platform,
+        clientInfo.browser,
+        scope,
+      ),
     );
 
     this.logger?.log?.(`Device trusted for user ${user.sub} (user opt-in)`);
@@ -1851,55 +1899,14 @@ export class AuthService {
       const tokenHash = this.jwtService.hashToken(refreshToken);
 
       // ============================================================================
-      // CRITICAL SECURITY FIX #1 & #2: Distributed Lock + Reuse Detection
+      // Find the session whose CURRENT refresh token this is
       // ============================================================================
-
-      // CRITICAL: We need to get session ID for locking, but we must lock BEFORE validation
-      // to prevent race conditions. So we do a quick, lightweight lookup first.
-      // Find session by refresh token hash - this is fast and allows us to get session ID
-      let session = await this.sessionService.findByRefreshToken(tokenHash);
+      const session = await this.sessionService.findByRefreshToken(tokenHash);
 
       if (!session || session.isRevoked) {
-        // ============================================================================
-        // RACE CONDITION GUARD: Multi-tab concurrent refresh handling
-        // ============================================================================
-        // When two tabs refresh simultaneously, Tab A rotates the token hash in the DB.
-        // Tab B then fails findByRefreshToken because the old hash no longer matches.
-        // Before assuming the session is truly gone, decode the JWT to get the sessionId
-        // and check if the session still exists. If it does, another tab already refreshed
-        // successfully. We fall through to the normal lock + reuse-detection path, which
-        // will recognise the stale token and return the current valid tokens gracefully.
-        // CRITICAL: we must NOT clear cookies here -- the browser already holds the valid
-        // new cookies from the winning tab's Set-Cookie response.
-        const tokenPayload = this.jwtService.decodeToken(refreshToken);
-        const tokenSessionId = tokenPayload?.sessionId;
-        const userId = tokenPayload?.sub || 'unknown';
-
-        if (tokenSessionId) {
-          const existingSession = (await this.sessionService.findByIdLight(
-            typeof tokenSessionId === 'string' ? parseInt(tokenSessionId, 10) : tokenSessionId,
-          )) as unknown as ISession | null;
-
-          if (existingSession && !existingSession.isRevoked) {
-            // Session is alive but the hash was rotated by a concurrent request.
-            // Treat this session as valid so we proceed into the lock+reuse path below.
-            this.logger?.debug?.(
-              `[REFRESH RACE] Token hash mismatch for session ${tokenSessionId}, user ${userId}. ` +
-                `Session is still valid -- another tab likely refreshed first. Falling through to lock+reuse path.`,
-            );
-            session = existingSession;
-          }
-        }
-
-        // If we still have no valid session after the race-condition check, the session
-        // truly does not exist or is revoked -- clear cookies to align client state.
-        if (!session || session.isRevoked) {
-          this.logger?.debug?.(
-            `Session not found or revoked for user ${userId}. Clearing cookies to prevent stale cookie loops.`,
-          );
-          this.clearAuthCookiesOnRefreshFailure(AuthErrorCode.SESSION_NOT_FOUND);
-          throw new NAuthException(AuthErrorCode.SESSION_NOT_FOUND, 'Session not found or revoked');
-        }
+        // Not the current token of any live session: either it was rotated out, or its
+        // session is gone. Rotated-out tokens are honoured only within the grace period.
+        return await this.handleRotatedRefreshToken(refreshToken, tokenHash);
       }
 
       // Acquire distributed lock using SESSION ID (not token hash)
@@ -1928,142 +1935,7 @@ export class AuthService {
           `[REFRESH DEBUG] Lock ${lockKey} acquired successfully in ${lockDuration}ms for token hash ${tokenHash.substring(0, 16)}...`,
         );
 
-        // CRITICAL: Check for token reuse IMMEDIATELY after acquiring lock
-        // If same session + cookie race → return current tokens (don't reissue)
-        // If different session → invalidate that session and reject (attack)
-        if (this.config.jwt.refreshToken.reuseDetection) {
-          const isAlreadyUsed = await this.sessionService.isRefreshTokenUsed(tokenHash);
-          if (isAlreadyUsed) {
-            // Decode token to get sessionId from JWT payload (without full validation)
-            // This allows us to check if the token belongs to the session we found
-            const tokenPayload = this.jwtService.decodeToken(refreshToken);
-            const tokenSessionId = tokenPayload?.sessionId;
-
-            // Get current session state to ensure it's still valid
-            const currentSession = (await this.sessionService.findByIdLight(session.id)) as unknown as ISession | null;
-            if (!currentSession || currentSession.isRevoked) {
-              throw new NAuthException(AuthErrorCode.SESSION_NOT_FOUND, 'Session not found or revoked');
-            }
-
-            // Check if token's sessionId matches the session we found
-            // If they match → cookie race (same session)
-            // If they don't match → attack (token stolen from different session)
-            if (tokenSessionId && tokenSessionId === session.id.toString()) {
-              // Same session - this is a cookie race condition
-              // Return the current valid tokens (user already has them from first request)
-
-              // SECURITY: Validate JWT expiry even for same-session reuse.
-              // Without this, an expired refresh token stays accepted for the
-              // full Redis used-token TTL, extending the effective token lifetime
-              // far beyond the configured expiresIn.
-              const reuseValidation = await this.jwtService.validateRefreshToken(refreshToken);
-              if (!reuseValidation.valid) {
-                this.logger?.warn?.(
-                  `[REFRESH] Same-session reuse detected but refresh token JWT has expired for session ${session.id}. ` +
-                    `The client may not be persisting rotated tokens.`,
-                );
-                this.clearAuthCookiesOnRefreshFailure(AuthErrorCode.TOKEN_INVALID);
-                throw new NAuthException(
-                  AuthErrorCode.TOKEN_INVALID,
-                  'Refresh token has expired. Please sign in again.',
-                );
-              }
-
-              this.logger?.debug?.(
-                `[REFRESH DEBUG] Token hash ${tokenHash.substring(0, 16)}... already used for same session ${session.id} - cookie race detected, returning current tokens`,
-              );
-
-              // Get user info
-              const user = (await this.userRepository.findOne({
-                where: { id: currentSession.userId },
-              })) as IUser | null;
-
-              if (!user) {
-                throw new NAuthException(AuthErrorCode.NOT_FOUND, 'User not found');
-              }
-
-              // Generate tokens from current session state (same as what the first request returned)
-              // These will match what the user already has, so no change needed
-              // Note: deviceId not included in token - session.deviceId is source of truth
-              const newTokens = await this.jwtService.generateTokenPair({
-                userId: user.sub,
-                email: user.email,
-                sessionId: currentSession.id.toString(),
-                tokenFamily: currentSession.tokenFamily,
-                refreshExpiresIn: this.resolveRefreshExpiresInForRequest(),
-              });
-
-              // Update session with these tokens (they're already there, but ensures consistency)
-              await this.sessionService.updateTokens(
-                currentSession.id,
-                this.jwtService.hashToken(newTokens.accessToken),
-                this.jwtService.hashToken(newTokens.refreshToken),
-              );
-
-              // Decode tokens to get expiry times
-              const accessTokenValidation = await this.jwtService.validateAccessToken(newTokens.accessToken);
-              const refreshTokenValidation = await this.jwtService.validateRefreshToken(newTokens.refreshToken);
-
-              // Return success with current tokens
-              return {
-                accessToken: newTokens.accessToken,
-                refreshToken: newTokens.refreshToken,
-                accessTokenExpiresAt: accessTokenValidation.payload?.exp || 0,
-                refreshTokenExpiresAt: refreshTokenValidation.payload?.exp || 0,
-              };
-            } else {
-              // Different session - this is an attack!
-              // A refresh token from one session cannot be used by another session
-              this.logger?.error?.(
-                `[REFRESH DEBUG] Token hash ${tokenHash.substring(0, 16)}... already used for different session - ATTACK DETECTED! Token sessionId: ${tokenSessionId}, Found session: ${session.id}. Revoking session ${session.id}`,
-              );
-
-              // Revoke the session that's trying to use a stolen token
-              await this.sessionService.revokeSession(session.id, 'Token reuse detected - possible token theft');
-
-              // Audit the attack
-              let userForAudit: IUser | null = null;
-              try {
-                userForAudit = (await this.userRepository.findOne({
-                  where: { id: session.userId },
-                })) as IUser | null;
-                if (userForAudit) {
-                  await this.auditService?.recordEvent({
-                    userId: userForAudit.id,
-                    eventType: AuthAuditEventType.SUSPICIOUS_ACTIVITY,
-                    eventStatus: 'SUSPICIOUS',
-                    riskFactor: 90,
-                    riskFactors: [RiskFactor.TOKEN_THEFT_ATTEMPT, RiskFactor.REFRESH_TOKEN_REUSE_DIFFERENT_SESSION],
-                    reason: 'Refresh token reuse from different session',
-                    // Client info automatically included from context
-                    description:
-                      'Refresh token from another session attempted to be used. Session revoked as security measure.',
-                    metadata: {
-                      sessionId: session.id,
-                      tokenSessionId,
-                      tokenHash: `${tokenHash.substring(0, 16)}...`,
-                      detectedAt: new Date().toISOString(),
-                      action: 'session_revoked',
-                    },
-                  });
-                }
-              } catch (auditError) {
-                const errorMessage = auditError instanceof Error ? auditError.message : 'Unknown error';
-                this.logger?.error?.(
-                  `Failed to record SUSPICIOUS_ACTIVITY audit event (token reuse): ${errorMessage}`,
-                  {
-                    error: auditError,
-                    userId: userForAudit?.id || session.userId,
-                  },
-                );
-              }
-
-              throw new NAuthException(AuthErrorCode.TOKEN_INVALID, 'Refresh token has already been used');
-            }
-          }
-        }
-
-        // NOW validate the refresh token (after lock is acquired and reuse check)
+        // Validate the refresh token (after the lock is acquired)
         // This ensures only one request can validate at a time per session
         const validation = await this.jwtService.validateRefreshToken(refreshToken);
 
@@ -2073,22 +1945,21 @@ export class AuthService {
 
         const payload = validation.payload;
 
-        // Re-check session after acquiring lock (it might have been revoked/updated)
-        // Since we have the lock, no other request can modify this session, but it might have been revoked
-        // We already have currentSession from the early reuse check, but re-fetch to ensure it's still valid
-        const lockedSession = (await this.sessionService.findByIdLight(session.id)) as unknown as ISession | null;
+        // Re-read the session by token hash now that we hold the lock. Another request may
+        // have rotated this token, or the session may have been revoked, between the lookup
+        // above and the lock.
+        const lockedSession = await this.sessionService.findByRefreshToken(tokenHash);
         if (!lockedSession || lockedSession.isRevoked || lockedSession.id !== session.id) {
           this.logger?.debug?.(
-            `Session changed after lock acquisition for user ${payload.sub}. Session may have been revoked.`,
+            `Session changed before the refresh lock was acquired for user ${payload.sub}. Handling as a rotated token.`,
           );
-          throw new NAuthException(AuthErrorCode.SESSION_NOT_FOUND, 'Session not found or revoked');
+          return await this.handleRotatedRefreshToken(refreshToken, tokenHash);
         }
 
-        // ============================================================================
-        // NOTE: We still do the atomic mark operation below as a double-check
-        // The early check above handles cookie race conditions where old tokens
-        // are sent before new cookies are received
-        // ============================================================================
+        // A session past its lifetime cannot be extended by refreshing it
+        if (lockedSession.expiresAt && new Date(lockedSession.expiresAt) < new Date()) {
+          throw new NAuthException(AuthErrorCode.SESSION_EXPIRED, 'Session has expired');
+        }
 
         // Resolve per-request refresh TTL once so both the generated token's
         // exp claim and the reuse-detection storage TTL stay aligned.
@@ -2100,42 +1971,29 @@ export class AuthService {
           const marked = await this.sessionService.markRefreshTokenAsUsed(tokenHash, refreshTokenTTL);
 
           if (!marked) {
-            // Token was already marked as used - reuse detected!
-            this.logger?.error?.(
-              `Token reuse detected for user ${payload.sub} - atomic mark failed, revoking entire token family ${payload.tokenFamily}`,
-            );
-
-            // Audit the reuse attempt
-            try {
-              const userForAudit = (await this.userRepository.findOne({
-                where: { sub: payload.sub },
-              })) as IUser | null;
-              if (userForAudit) {
-                await this.auditService?.recordEvent({
-                  userId: userForAudit.id,
-                  eventType: AuthAuditEventType.SUSPICIOUS_ACTIVITY,
-                  eventStatus: 'SUSPICIOUS',
-                  riskFactor: 75,
-                  riskFactors: [RiskFactor.TOKEN_REUSE_ATTEMPT],
-                  reason: 'Token reuse attempt blocked',
-                  // Client info automatically included from context
-                  description:
-                    'Refresh token reuse attempt detected via atomic operation. Legitimate user session preserved.',
-                  metadata: {
-                    tokenFamily: payload.tokenFamily,
-                    detectedAt: new Date().toISOString(),
-                    action: 'reuse_blocked_atomic',
-                  },
-                });
-              }
-            } catch (auditError) {
-              this.logger?.warn?.('Failed to record SUSPICIOUS_ACTIVITY audit event', { error: auditError });
+            // Already marked, yet still this session's current token (re-read above, under the
+            // lock). That is not a replay: a replayed token is one the session has moved on
+            // from, and those are turned away before this point. It means an earlier exchange
+            // of this token began and never finished (a storage or database error after the
+            // mark). Refusing here ended the session of any client that simply retried.
+            const unfinished = await this.sessionService.findRotationResult<TokenResponse>(refreshToken);
+            if (unfinished?.accessToken && unfinished.refreshToken) {
+              // The earlier exchange got as far as minting tokens: finish it with those
+              await this.sessionService.updateTokens(
+                lockedSession.id,
+                this.jwtService.hashToken(unfinished.accessToken),
+                this.jwtService.hashToken(unfinished.refreshToken),
+              );
+              this.logger?.debug?.(`Completed an unfinished refresh for session ${lockedSession.id}`);
+              return unfinished;
             }
 
-            throw new NAuthException(AuthErrorCode.TOKEN_INVALID, 'Refresh token has already been used');
+            this.logger?.debug?.(
+              `Refresh token for session ${lockedSession.id} was marked by an exchange that did not finish - exchanging it again`,
+            );
+          } else {
+            this.logger?.debug?.(`Marked refresh token as used for session ${lockedSession.id}`);
           }
-
-          this.logger?.debug?.(`Marked refresh token as used for session ${lockedSession.id}`);
         }
 
         // Generate new token pair with same family
@@ -2148,8 +2006,28 @@ export class AuthService {
           refreshExpiresIn: resolvedRefreshExpiresIn,
         });
 
+        // Decode new tokens to get expiry times
+        const accessTokenValidation = await this.jwtService.validateAccessToken(newTokens.accessToken);
+        const refreshTokenValidation = await this.jwtService.validateRefreshToken(newTokens.refreshToken);
+
+        const refreshed: TokenResponse = {
+          accessToken: newTokens.accessToken,
+          refreshToken: newTokens.refreshToken,
+          accessTokenExpiresAt: accessTokenValidation.payload?.exp || 0,
+          refreshTokenExpiresAt: refreshTokenValidation.payload?.exp || 0,
+        };
+
+        // Remember what the old token became BEFORE the session stops recognising it, so a
+        // second tab or a retried request that arrives a moment later gets these same tokens
+        // instead of looking like a replay.
+        await this.sessionService.rememberRotation(
+          refreshToken,
+          refreshed as unknown as Record<string, unknown>,
+          this.getRotationGraceSeconds(),
+        );
+
         // Update session with new token hashes (token rotation)
-        // This automatically invalidates the old tokens as they won't match the session
+        // From here on the old refresh token is no longer the session's token
         await this.sessionService.updateTokens(
           lockedSession.id,
           this.jwtService.hashToken(newTokens.accessToken),
@@ -2158,16 +2036,7 @@ export class AuthService {
 
         this.logger?.log?.(`Token refreshed successfully for user ${payload.sub}`);
 
-        // Decode new tokens to get expiry times
-        const accessTokenValidation = await this.jwtService.validateAccessToken(newTokens.accessToken);
-        const refreshTokenValidation = await this.jwtService.validateRefreshToken(newTokens.refreshToken);
-
-        return {
-          accessToken: newTokens.accessToken,
-          refreshToken: newTokens.refreshToken,
-          accessTokenExpiresAt: accessTokenValidation.payload?.exp || 0,
-          refreshTokenExpiresAt: refreshTokenValidation.payload?.exp || 0,
-        };
+        return refreshed;
       } catch (error: unknown) {
         // Best-effort cookie cleanup for session-invalid refresh errors.
         if (error instanceof NAuthException) {
@@ -2197,6 +2066,120 @@ export class AuthService {
       this.clearAuthCookiesOnRefreshFailure(AuthErrorCode.TOKEN_INVALID);
       throw new NAuthException(AuthErrorCode.INTERNAL_ERROR, 'An error occurred while refreshing the token');
     }
+  }
+
+  /**
+   * How long a refresh token stays exchangeable after it was rotated out, in seconds.
+   *
+   * @returns `jwt.refreshToken.rotationGracePeriod`, or 30 when unset
+   */
+  private getRotationGraceSeconds(): number {
+    const configured = this.config.jwt.refreshToken.rotationGracePeriod;
+    return typeof configured === 'number' && configured >= 0 ? configured : 30;
+  }
+
+  /**
+   * Handle a refresh token that is not the current token of a live session.
+   *
+   * A refresh token is single-use: each refresh replaces it. A token that has been replaced is
+   * honoured only for a short grace period, and then only by returning the tokens the first
+   * exchange produced (two tabs refreshing at once, or a retry after a lost response). Outside
+   * the grace period it is a replay: it is refused, and with `reuseDetection` the session is
+   * revoked, because someone other than the legitimate client may be holding a copy.
+   *
+   * Before this check, any refresh token ever issued for a live session could be exchanged for
+   * new tokens until its own expiry, so a stolen token outlived every rotation.
+   *
+   * @param refreshToken - The presented refresh token
+   * @param tokenHash - Its hash, for logging
+   * @returns The tokens the first exchange produced, when still within the grace period
+   * @throws {NAuthException} SESSION_NOT_FOUND when the token is not ours or its session is gone
+   * @throws {NAuthException} TOKEN_INVALID when the token was already exchanged
+   */
+  private async handleRotatedRefreshToken(refreshToken: string, tokenHash: string): Promise<TokenResponse> {
+    // It must at least be a genuine, unexpired refresh token. Nothing in it is trusted before
+    // the signature is checked.
+    const validation = await this.jwtService.validateRefreshToken(refreshToken);
+
+    // Genuine but past its own expiry (the signature is checked before the expiry, so the
+    // payload can be read). The client is holding an old token while its session may well be
+    // alive under a newer one, so say the token expired, as earlier releases did, instead of
+    // that the session is gone. An expired token cannot be exchanged, so nothing is revoked.
+    if (!validation.valid && validation.errorType === 'expired') {
+      const expiredSessionId = this.jwtService.decodeToken(refreshToken)?.sessionId;
+      const expiredTokenSession = expiredSessionId
+        ? ((await this.sessionService.findByIdLight(
+            typeof expiredSessionId === 'string' ? parseInt(expiredSessionId, 10) : expiredSessionId,
+          )) as unknown as ISession | null)
+        : null;
+      if (expiredTokenSession && !expiredTokenSession.isRevoked) {
+        this.logger?.debug?.(
+          `[REFRESH] Expired refresh token presented for live session ${expiredTokenSession.id} (token hash ${tokenHash.substring(0, 16)}...)`,
+        );
+        this.clearAuthCookiesOnRefreshFailure(AuthErrorCode.TOKEN_INVALID);
+        throw new NAuthException(AuthErrorCode.TOKEN_INVALID, 'Refresh token has expired. Please sign in again.');
+      }
+    }
+
+    const sessionId = validation.valid ? validation.payload?.sessionId : undefined;
+    const liveSession = sessionId
+      ? ((await this.sessionService.findByIdLight(
+          typeof sessionId === 'string' ? parseInt(sessionId, 10) : sessionId,
+        )) as unknown as ISession | null)
+      : null;
+
+    if (!liveSession || liveSession.isRevoked) {
+      this.logger?.debug?.('Session not found or revoked. Clearing cookies to prevent stale cookie loops.');
+      this.clearAuthCookiesOnRefreshFailure(AuthErrorCode.SESSION_NOT_FOUND);
+      throw new NAuthException(AuthErrorCode.SESSION_NOT_FOUND, 'Session not found or revoked');
+    }
+
+    // Rotated a moment ago by another tab or by a request whose response was lost:
+    // hand back the very same tokens.
+    const sameTokens = await this.sessionService.findRotationResult<TokenResponse>(refreshToken);
+    if (sameTokens) {
+      this.logger?.debug?.(
+        `[REFRESH] Token hash ${tokenHash.substring(0, 16)}... was rotated moments ago for session ${liveSession.id} - returning the same tokens`,
+      );
+      return sameTokens;
+    }
+
+    // Outside the grace period: this token was replaced and is being replayed
+    this.logger?.warn?.(
+      `[REFRESH] Rotated refresh token replayed for session ${liveSession.id} (token hash ${tokenHash.substring(0, 16)}...)`,
+    );
+
+    if (this.config.jwt.refreshToken.reuseDetection) {
+      await this.sessionService.revokeSession(liveSession.id, 'Refresh token reuse detected - possible token theft');
+
+      try {
+        await this.auditService?.recordEvent({
+          userId: liveSession.userId,
+          eventType: AuthAuditEventType.SUSPICIOUS_ACTIVITY,
+          eventStatus: 'SUSPICIOUS',
+          riskFactor: 90,
+          riskFactors: [RiskFactor.TOKEN_THEFT_ATTEMPT, RiskFactor.TOKEN_REUSE_ATTEMPT],
+          reason: 'Rotated refresh token replayed',
+          // Client info automatically included from context
+          description: 'A refresh token that had already been exchanged was presented again. Session revoked.',
+          metadata: {
+            sessionId: liveSession.id,
+            tokenHash: `${tokenHash.substring(0, 16)}...`,
+            detectedAt: new Date().toISOString(),
+            action: 'session_revoked',
+          },
+        });
+      } catch (auditError) {
+        const errorMessage = auditError instanceof Error ? auditError.message : 'Unknown error';
+        this.logger?.error?.(`Failed to record SUSPICIOUS_ACTIVITY audit event (token reuse): ${errorMessage}`, {
+          error: auditError,
+          userId: liveSession.userId,
+        });
+      }
+    }
+
+    this.clearAuthCookiesOnRefreshFailure(AuthErrorCode.TOKEN_INVALID);
+    throw new NAuthException(AuthErrorCode.TOKEN_INVALID, 'Refresh token has already been used');
   }
 
   // ============================================================================
@@ -2968,6 +2951,8 @@ export class AuthService {
         newPassword: dto.newPassword,
         mustChangePassword: false,
         revokeSessions: true,
+        // The old password was verified against this hash (or the account had none)
+        expectedPasswordHash: user.passwordHash ?? null,
         revokeReason: 'Password changed',
         audit: {
           eventType: AuthAuditEventType.PASSWORD_CHANGED,
@@ -2994,15 +2979,21 @@ export class AuthService {
    * await authService.updateUserAttributes({ email: 'test@example.com' });
    */
   async updateUserAttributes(dto: UpdateUserAttributesDTO): Promise<UserResponseDTO> {
+    // Ensure DTO is validated (supports direct usage without framework validation). This also
+    // strips every field the self-service DTO does not declare, `sub` included.
+    dto = await ensureValidatedDto(UpdateUserAttributesDTO, dto);
     const currentUser = this.getCurrentUserOrThrow();
-    // SECURITY: force `retainVerification: false` on the self-service path, after the
-    // spread, so a caller cannot smuggle it through the request body. `retainVerification`
-    // is admin-only; a self-service email/phone change must always reset the corresponding
-    // verification flag, otherwise a user could claim an address they do not own and keep
-    // it flagged verified (privilege escalation via verified-email trust).
+    // SECURITY: `sub` and `retainVerification` are set AFTER the spread, so nothing in the
+    // request body can override them.
+    // - `sub` always names the authenticated user. Placed before the spread, a `sub` in the
+    //   body replaced it and the caller edited another account: its email, phone and MFA.
+    // - `retainVerification` is admin-only; a self-service email/phone change must always
+    //   reset the corresponding verification flag, otherwise a user could claim an address
+    //   they do not own and keep it flagged verified (privilege escalation via
+    //   verified-email trust).
     const adminDto = Object.assign(new AdminUpdateUserAttributesDTO(), {
-      sub: currentUser.sub,
       ...dto,
+      sub: currentUser.sub,
       retainVerification: false,
     });
     return await this.userService.updateUserAttributes(adminDto);
@@ -3269,10 +3260,20 @@ export class AuthService {
         newPassword: dto.newPassword,
         mustChangePassword: false,
         revokeSessions: true,
+        // The account's password must not have changed since this request looked it up
+        expectedPasswordHash: user.passwordHash ?? null,
         revokeReason: 'Password reset',
         beforePersist: async () => {
           // Consume code (throws if invalid/expired/too many attempts)
           await this.passwordResetService!.consumeValidCode(user, dto.code);
+        },
+        // The code just consumed must still be on record when the password is written. An
+        // account claim deletes the account's codes, and a reset that was already past the
+        // code check must not then set a password on the claimed account.
+        confirmInTransaction: async (scope) => {
+          if (!(await this.passwordResetService!.hasConsumedCode(user, 'password_reset', scope))) {
+            throw new NAuthException(AuthErrorCode.PASSWORD_RESET_CODE_INVALID, 'Invalid password reset code');
+          }
         },
         audit: {
           eventType: AuthAuditEventType.PASSWORD_RESET_COMPLETED,
@@ -3292,6 +3293,137 @@ export class AuthService {
   // ============================================================================
   // Helper Methods
   // ============================================================================
+
+  /**
+   * Confirm the password a login just verified is still the account's password, and withdraw
+   * what the login issued if it is not.
+   *
+   * `login()` reads the user, then spends a few hundred milliseconds verifying the hash. A
+   * password reset, a password change or an account claim that commits in that window revokes
+   * the account's sessions and challenges, but not the one this login creates afterwards from
+   * its stale copy. Someone holding the old password could keep a login in flight at all times
+   * and so stay signed in through any of them.
+   *
+   * The row is re-read under a shared lock, after the session or challenge has been written.
+   * The lock makes the read wait for a credential change that is mid-transaction, so either
+   * that change sees and revokes what was issued, or this check sees the change. Both orders
+   * end with nothing left for the old password.
+   *
+   * @param user - User as read before the password was verified
+   * @param identifier - Identifier the caller logged in with, for the login-attempt record
+   * @param issued - What the login produced: tokens, or a challenge session
+   * @throws {NAuthException} INVALID_CREDENTIALS when the password is no longer current
+   */
+  private async assertPasswordStillCurrent(
+    user: IUser,
+    identifier: string,
+    issued: { accessToken?: string; session?: string },
+  ): Promise<void> {
+    const verifiedHash = user.passwordHash;
+    if (!verifiedHash) {
+      return;
+    }
+
+    const current = await this.userRepository.manager.transaction(
+      async (trx) =>
+        await existsLocked(trx.getRepository<BaseUser>(this.userRepository.target), {
+          id: user.id,
+          passwordHash: verifiedHash,
+        }),
+    );
+    if (current) {
+      return;
+    }
+
+    this.logger?.warn?.(`Login aborted - credentials changed while signing in (sub: ${user.sub})`);
+
+    // Withdraw what was issued on the strength of the old password.
+    await this.withdrawIssuedCredentials(issued, 'Credentials changed during sign-in');
+
+    await this.helpers.recordLoginAttempt(identifier, false, 'credentials_changed', user.id);
+    throw new NAuthException(AuthErrorCode.INVALID_CREDENTIALS, 'Invalid credentials');
+  }
+
+  /**
+   * Take back what a sign-in just issued: revoke the session behind an access token, and
+   * discard a challenge session.
+   *
+   * Used when a sign-in turns out to have been overtaken by a change to the account (a new
+   * password, or the account being claimed by the owner of its email). Best-effort: the caller
+   * refuses the sign-in whether or not this succeeds.
+   *
+   * @param issued - What the sign-in produced: tokens, or a challenge session
+   * @param reason - Why it is being withdrawn, recorded on the revoked session
+   * @internal
+   */
+  async withdrawIssuedCredentials(issued: { accessToken?: string; session?: string }, reason: string): Promise<void> {
+    try {
+      if (issued.accessToken) {
+        const sessionId = this.jwtService.decodeToken(issued.accessToken)?.sessionId;
+        if (sessionId) {
+          await this.sessionService.revokeSession(sessionId, reason);
+        }
+      }
+      if (issued.session) {
+        await this.challengeService.discardSession(issued.session);
+      }
+    } catch (cleanupError) {
+      const errorMessage = cleanupError instanceof Error ? cleanupError.message : 'Unknown error';
+      this.logger?.error?.(`Failed to withdraw credentials issued to an overtaken sign-in: ${errorMessage}`, {
+        error: cleanupError,
+      });
+    }
+  }
+
+  /**
+   * Confirm the account was not claimed while a challenge was being answered, and withdraw what
+   * the answer issued if it was.
+   *
+   * Answering a challenge reads the account, then creates a session. When the owner of the
+   * account's email claims it in between, the claim revokes the sessions and challenges it can
+   * see, but not what this answer creates afterwards from its earlier copy. Someone who planted
+   * the account could keep a challenge answer in flight and stay signed in through the claim.
+   *
+   * Only an account whose email was unproven when the challenge was read can be claimed, and a
+   * claim is what proves it. So the row is read again under a shared lock, after the session
+   * exists, expecting the email to be unproven still. The lock waits for a claim in progress, so
+   * either the claim sees and revokes the session, or this check sees the claim.
+   *
+   * @param user - Account as it was when the challenge was read
+   * @param challengeType - The challenge that was answered
+   * @param issued - What the answer produced: tokens, or the next challenge session
+   * @throws {NAuthException} CHALLENGE_INVALID when the account's email was proven by someone else meanwhile
+   */
+  private async assertNotClaimedMeanwhile(
+    user: IUser | undefined,
+    challengeType: string,
+    issued: { accessToken?: string; session?: string },
+  ): Promise<void> {
+    // Answering VERIFY_EMAIL is itself what proves the email, and so is enrolling email MFA,
+    // which verifies a code sent to the address.
+    if (!user || user.isEmailVerified || challengeType === 'VERIFY_EMAIL' || emailProvenInRequest(user.id as number)) {
+      return;
+    }
+
+    const manager = this.userRepository.manager as EntityManager | undefined;
+    if (typeof manager?.transaction !== 'function') {
+      return;
+    }
+    const stillUnproven = await manager.transaction(
+      async (trx) =>
+        await existsLocked(trx.getRepository<BaseUser>(this.userRepository.target), {
+          id: user.id,
+          isEmailVerified: false,
+        }),
+    );
+    if (stillUnproven) {
+      return;
+    }
+
+    this.logger?.warn?.(`Challenge answer withdrawn - the account changed while it was answered (sub: ${user.sub})`);
+    await this.withdrawIssuedCredentials(issued, 'Account changed during sign-in');
+    throw new NAuthException(AuthErrorCode.CHALLENGE_INVALID, 'This account just changed. Please sign in again.');
+  }
 
   private getCurrentUserOrThrow(): IUser {
     const currentUser = ContextStorage.get<IUser>('CURRENT_USER');

@@ -24,6 +24,25 @@ export class CsrfService {
   ) {}
 
   /**
+   * Whether CSRF protection is on.
+   *
+   * On by default in cookie and hybrid delivery, whether or not `security.csrf` is present.
+   * Off only when `security.csrf.enabled` is explicitly `false`.
+   *
+   * @returns `true` unless the application switched CSRF protection off
+   *
+   * @example
+   * ```typescript
+   * if (csrfService.isEnabled()) {
+   *   res.cookie(csrfService.getCookieName(), csrfService.generateToken(), csrfService.getCookieOptions());
+   * }
+   * ```
+   */
+  isEnabled(): boolean {
+    return this.config.security?.csrf?.enabled !== false;
+  }
+
+  /**
    * Generate a cryptographically secure CSRF token
    *
    * @returns CSRF token as hexadecimal string
@@ -42,6 +61,11 @@ export class CsrfService {
   /**
    * Get CSRF cookie options from configuration
    *
+   * With `security.csrf.cookieOptions` set, those values are used and anything left out falls
+   * back to `secure: true`, `sameSite: 'strict'` and no domain. With it omitted, `secure`,
+   * `sameSite` and `domain` follow `tokenDelivery.cookieOptions`, so the frontend that receives
+   * the auth cookies (a subdomain SPA, or plain HTTP in local development) can read this one too.
+   *
    * @returns Cookie options object with defaults
    *
    * @example
@@ -59,11 +83,12 @@ export class CsrfService {
     priority: 'low' | 'medium' | 'high';
   } {
     const config = this.config.security?.csrf?.cookieOptions;
+    const authCookies = config ? undefined : this.config.tokenDelivery?.cookieOptions;
     return {
       httpOnly: false, // Fixed: CSRF token must be readable by JavaScript to send in header
-      secure: config?.secure ?? true,
-      sameSite: config?.sameSite ?? 'strict',
-      domain: config?.domain,
+      secure: config?.secure ?? (authCookies ? authCookies.secure !== false : true),
+      sameSite: config?.sameSite ?? authCookies?.sameSite ?? 'strict',
+      domain: config?.domain ?? authCookies?.domain,
       path: config?.path ?? '/',
       priority: (config?.priority as 'low' | 'medium' | 'high') ?? 'high',
     };

@@ -597,7 +597,7 @@ fastify.post(
 }
 ```
 
-For `cookies` or `hybrid` mode, the refresh token is sent automatically via the `nauth_refresh_token` httpOnly cookie. The body can be empty — the route handler falls back to the cookie value.
+For `cookies` or `hybrid` mode, the refresh token is sent automatically via the `nauth_refresh_token` httpOnly cookie. The body can be empty — the route handler falls back to the cookie value. It does so only when the new tokens go back as cookies: on a route that returns them in the body, the token has to be in the body.
 
 **Response**:
 
@@ -611,7 +611,7 @@ For `cookies` or `hybrid` mode, the refresh token is sent automatically via the 
 ```
 
 :::warning[Reuse detection]
-If `jwt.refreshToken.reuseDetection: true` (recommended), using an already-rotated refresh token invalidates the **entire token family** and forces re-authentication. This detects token theft — if an attacker replays an old refresh token, all sessions in that family are revoked.
+A rotated refresh token keeps working for `jwt.refreshToken.rotationGracePeriod` seconds (default 30) and returns the same new tokens, then it is refused. If `jwt.refreshToken.reuseDetection: true` (recommended), presenting it after that also revokes the **session** and forces re-authentication. This detects token theft — if an attacker replays an old refresh token, the session it belongs to is revoked.
 :::
 
 ## Logout

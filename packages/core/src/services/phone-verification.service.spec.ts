@@ -1,5 +1,6 @@
-import { Repository } from 'typeorm';
+import { LessThan, Repository } from 'typeorm';
 import { PhoneVerificationService } from './phone-verification.service';
+import { hashDestination } from './verification-code';
 import { NAuthException } from '../exceptions/nauth.exception';
 import { ClientInfoService } from './client-info.service';
 import { SMSProvider } from '../interfaces/provider.interface';
@@ -134,12 +135,16 @@ describe('PhoneVerificationService', () => {
       save: jest.fn(),
       findOne: jest.fn(),
       find: jest.fn(),
-      update: jest.fn().mockResolvedValue({ affected: 0 } as any),
+      // Consuming a code is a conditional update; one row affected means it was still unused
+      update: jest.fn().mockResolvedValue({ affected: 1 } as any),
+      // Counting an attempt is a conditional increment; one row affected means an attempt was left
+      increment: jest.fn().mockResolvedValue({ affected: 1 } as any),
       count: jest.fn(),
     } as any;
 
     mockUserRepository = {
       findOne: jest.fn(),
+      find: jest.fn().mockResolvedValue([]),
       save: jest.fn(),
       update: jest.fn().mockResolvedValue({ affected: 1 } as any),
     } as any;
@@ -334,6 +339,46 @@ describe('PhoneVerificationService', () => {
         expect(error.code).toBe(AuthErrorCode.RATE_LIMIT_SMS);
         expect(mockUserRepository.findOne).not.toHaveBeenCalled();
       }
+    });
+
+    it('should record which number the code was sent to', async () => {
+      mockUserRepository.findOne.mockResolvedValue(mockUser as any);
+      mockVerificationTokenRepository.findOne.mockResolvedValue(null);
+      mockVerificationTokenRepository.create.mockReturnValue(mockVerificationToken as any);
+      mockVerificationTokenRepository.save.mockResolvedValue(mockVerificationToken as any);
+
+      await service.sendVerificationSMS(createSendVerificationSMSDto({ sub: 'user-sub-123' }));
+
+      expect(mockVerificationTokenRepository.create).toHaveBeenCalledWith(
+        expect.objectContaining({ metadata: { destinationHash: hashDestination('+1234567890') } }),
+      );
+    });
+
+    it('should send a fresh code at once when the outstanding one went to a previous number', async () => {
+      // An unused code sent seconds ago, but to the number the account had before
+      const codeForOldNumber = {
+        ...mockVerificationToken,
+        usedAt: null,
+        createdAt: new Date(Date.now() - 5000),
+        metadata: { destinationHash: hashDestination('+15550000000') },
+      };
+      mockUserRepository.findOne.mockResolvedValue(mockUser as any);
+      mockVerificationTokenRepository.findOne.mockResolvedValue(codeForOldNumber as any);
+      mockVerificationTokenRepository.create.mockReturnValue(mockVerificationToken as any);
+      mockVerificationTokenRepository.save.mockResolvedValue(mockVerificationToken as any);
+
+      await service.sendVerificationSMS(
+        Object.assign(createSendVerificationSMSDto({ sub: 'user-sub-123' }), { challengeSessionId: 9 }),
+      );
+
+      // Not re-linked to the new challenge: that let the old code verify a number it was never sent to
+      expect(mockVerificationTokenRepository.update).not.toHaveBeenCalledWith({ id: 456 }, { challengeSessionId: 9 });
+      expect(mockSmsProvider.sendOTP).toHaveBeenCalledWith(
+        '+1234567890',
+        expect.any(String),
+        expect.any(String),
+        expect.any(Object),
+      );
     });
 
     it('should enforce resend delay', async () => {
@@ -939,13 +984,20 @@ describe('PhoneVerificationService', () => {
   // ============================================================================
 
   describe('verifyPhoneWithCode', () => {
+    /** A fresh copy of the outstanding code, so tests do not share mutations. */
+    const outstanding = (overrides: Record<string, unknown> = {}): any => ({
+      ...mockVerificationToken,
+      attempts: 0,
+      usedAt: null,
+      isExpired: jest.fn().mockReturnValue(false),
+      ...overrides,
+    });
+
     it('should verify phone with valid code', async () => {
-      mockVerificationTokenRepository.find.mockResolvedValue([mockVerificationToken] as any);
       mockConfig.signup!.verificationMethod = 'phone';
-      mockUserRepository.findOne
-        .mockResolvedValueOnce(mockUser as any) // user lookup by token.userId during matching loop
-        .mockResolvedValueOnce({ ...mockUser, isPhoneVerified: true } as any); // refetch after update
-      mockVerificationTokenRepository.save.mockResolvedValue(mockVerificationToken as any);
+      mockUserRepository.find.mockResolvedValue([mockUser] as any); // accounts holding the number
+      mockVerificationTokenRepository.findOne.mockResolvedValue(outstanding());
+      mockUserRepository.findOne.mockResolvedValue({ ...mockUser, isPhoneVerified: true } as any); // refetch after update
 
       const result = await service.verifyPhoneWithCode(
         createVerifyPhoneWithCodeDto({ phone: '+1234567890', code: '123456' }),
@@ -969,8 +1021,6 @@ describe('PhoneVerificationService', () => {
     });
 
     it('should throw NAuthException for invalid code', async () => {
-      mockVerificationTokenRepository.find.mockResolvedValue([]); // No matching tokens
-
       try {
         await service.verifyPhoneWithCode(createVerifyPhoneWithCodeDto({ phone: '+1234567890', code: 'wrong-code' }));
         fail('Should have thrown NAuthException');
@@ -981,128 +1031,151 @@ describe('PhoneVerificationService', () => {
       }
     });
 
-    it('should throw NAuthException when no matching user phone', async () => {
-      const tokenForDifferentUser = {
-        ...mockVerificationToken,
-        userId: 999,
-      };
-      const differentUser = {
-        ...mockUser,
-        id: 999,
-        phone: '+9999999999', // Different phone
-      };
-      mockVerificationTokenRepository.find.mockResolvedValue([tokenForDifferentUser] as any);
-      mockUserRepository.findOne.mockResolvedValue(differentUser as any);
+    it('should throw NAuthException when no account holds the phone', async () => {
+      mockUserRepository.find.mockResolvedValue([]);
 
-      try {
-        await service.verifyPhoneWithCode(createVerifyPhoneWithCodeDto({ phone: '+1234567890', code: '123456' }));
-        fail('Should have thrown NAuthException');
-      } catch (error: any) {
-        expect(error).toBeInstanceOf(NAuthException);
-        expect(error.code).toBe(AuthErrorCode.VERIFICATION_CODE_INVALID);
-      }
+      await expect(
+        service.verifyPhoneWithCode(createVerifyPhoneWithCodeDto({ phone: '+1234567890', code: '123456' })),
+      ).rejects.toMatchObject({ code: AuthErrorCode.VERIFICATION_CODE_INVALID });
+
+      expect(mockVerificationTokenRepository.increment).not.toHaveBeenCalled();
     });
 
-    it('should throw NAuthException for expired code', async () => {
-      const expiredToken = {
-        ...mockVerificationToken,
-        expiresAt: new Date(Date.now() - 1000),
-        isExpired: jest.fn().mockReturnValue(true),
-      };
-      mockVerificationTokenRepository.find.mockResolvedValue([expiredToken] as any);
-      mockUserRepository.findOne.mockResolvedValue(mockUser as any);
+    it('should find the outstanding code through the phone, never through the submitted code', async () => {
+      mockUserRepository.find.mockResolvedValue([mockUser] as any);
+      mockVerificationTokenRepository.findOne.mockResolvedValue(outstanding({ code: '999999' }));
 
-      try {
-        await service.verifyPhoneWithCode(createVerifyPhoneWithCodeDto({ phone: '+1234567890', code: '123456' }));
-        fail('Should have thrown NAuthException');
-      } catch (error: any) {
-        expect(error).toBeInstanceOf(NAuthException);
-        expect(error.code).toBe(AuthErrorCode.VERIFICATION_CODE_EXPIRED);
-      }
+      await expect(
+        service.verifyPhoneWithCode(createVerifyPhoneWithCodeDto({ phone: '+1234567890', code: '123456' })),
+      ).rejects.toMatchObject({ code: AuthErrorCode.VERIFICATION_CODE_INVALID });
+
+      expect(mockUserRepository.find).toHaveBeenCalledWith({ where: { phone: '+1234567890' } });
+      // A lookup that included the code would never find the token for a wrong guess,
+      // so the guess would never be counted.
+      const where = (mockVerificationTokenRepository.findOne.mock.calls[0][0] as any).where;
+      expect(where).not.toHaveProperty('code');
+      expect(where).toMatchObject({ userId: 123, type: 'phone' });
     });
 
-    it('should throw NAuthException after max attempts', async () => {
-      const exhaustedToken = {
-        ...mockVerificationToken,
-        attempts: 3,
-        isExpired: jest.fn().mockReturnValue(false),
-        maxAttemptsExceeded: jest.fn().mockReturnValue(true),
-      };
-      mockVerificationTokenRepository.find.mockResolvedValue([exhaustedToken] as any);
-      mockUserRepository.findOne.mockResolvedValue(mockUser as any);
-
-      try {
-        await service.verifyPhoneWithCode(createVerifyPhoneWithCodeDto({ phone: '+1234567890', code: '123456' }));
-        fail('Should have thrown NAuthException');
-      } catch (error: any) {
-        expect(error).toBeInstanceOf(NAuthException);
-        expect(error.code).toBe(AuthErrorCode.VERIFICATION_TOO_MANY_ATTEMPTS);
-      }
-    });
-
-    it('should increment attempts on invalid code', async () => {
-      const tokenWithWrongCode = {
-        ...mockVerificationToken,
-        code: '999999', // Different code
-        attempts: 0,
-      };
-      mockVerificationTokenRepository.find.mockResolvedValue([tokenWithWrongCode] as any);
-      mockUserRepository.findOne.mockResolvedValue(mockUser as any);
-      mockVerificationTokenRepository.save.mockResolvedValue(tokenWithWrongCode as any);
+    it('should count a wrong guess against the outstanding code', async () => {
+      mockUserRepository.find.mockResolvedValue([mockUser] as any);
+      mockVerificationTokenRepository.findOne.mockResolvedValue(outstanding({ code: '999999' }));
 
       try {
         await service.verifyPhoneWithCode(createVerifyPhoneWithCodeDto({ phone: '+1234567890', code: '123456' }));
         fail('Should have thrown NAuthException');
       } catch (error: any) {
         expect(error.code).toBe(AuthErrorCode.VERIFICATION_CODE_INVALID);
-        expect(mockVerificationTokenRepository.save).toHaveBeenCalledWith(
-          (expect as any).objectContaining({
-            attempts: 1, // Incremented
-          }),
+        expect(error.details).toMatchObject({ attemptsRemaining: 2 });
+        expect(mockVerificationTokenRepository.increment).toHaveBeenCalledWith(
+          expect.objectContaining({ id: 456 }),
+          'attempts',
+          1,
         );
         expect(mockAuditService.recordEvent).toHaveBeenCalledWith(
-          (expect as any).objectContaining({
-            eventType: (expect as any).any(String),
+          expect.objectContaining({
+            eventType: expect.any(String),
             eventStatus: 'FAILURE',
           }),
         );
       }
     });
 
-    it('should handle multiple tokens with same code and select correct user', async () => {
-      const token1 = {
-        ...mockVerificationToken,
-        userId: 123,
-        code: '123456',
-      };
-      const token2 = {
-        ...mockVerificationToken,
-        userId: 456,
-        code: '123456',
-      };
-      const user2 = {
-        ...mockUser,
-        id: 456,
-        phone: '+9876543210',
-      };
-      mockVerificationTokenRepository.find.mockResolvedValue([token1, token2] as any);
-      mockUserRepository.findOne
-        .mockResolvedValueOnce(mockUser as any) // First call for user 123
-        .mockResolvedValueOnce(user2 as any); // Second call for user 456
+    it('should count the IP attempt even when no account holds the phone', async () => {
+      mockUserRepository.find.mockResolvedValue([]);
+      mockStorageAdapter.incr.mockResolvedValue(21); // over the per-IP limit of 20
+
+      await expect(
+        service.verifyPhoneWithCode(createVerifyPhoneWithCodeDto({ phone: '+1234567890', code: '123456' })),
+      ).rejects.toMatchObject({ code: AuthErrorCode.VERIFICATION_TOO_MANY_ATTEMPTS });
+    });
+
+    it('should throw NAuthException for expired code', async () => {
+      mockUserRepository.find.mockResolvedValue([mockUser] as any);
+      mockVerificationTokenRepository.findOne.mockResolvedValue(
+        outstanding({ expiresAt: new Date(Date.now() - 1000), isExpired: jest.fn().mockReturnValue(true) }),
+      );
+
+      await expect(
+        service.verifyPhoneWithCode(createVerifyPhoneWithCodeDto({ phone: '+1234567890', code: '123456' })),
+      ).rejects.toMatchObject({ code: AuthErrorCode.VERIFICATION_CODE_EXPIRED });
+    });
+
+    it('should check expiration using expiresAt date if method not available', async () => {
+      mockUserRepository.find.mockResolvedValue([mockUser] as any);
+      mockVerificationTokenRepository.findOne.mockResolvedValue(
+        outstanding({ expiresAt: new Date(Date.now() - 1000), isExpired: undefined }),
+      );
+
+      await expect(
+        service.verifyPhoneWithCode(createVerifyPhoneWithCodeDto({ phone: '+1234567890', code: '123456' })),
+      ).rejects.toMatchObject({ code: AuthErrorCode.VERIFICATION_CODE_EXPIRED });
+    });
+
+    it('should refuse even the correct code once the code has no attempts left', async () => {
+      mockUserRepository.find.mockResolvedValue([mockUser] as any);
+      mockVerificationTokenRepository.findOne.mockResolvedValue(outstanding({ attempts: 3 }));
+      // The conditional increment matches no row: the attempt limit is already reached
+      mockVerificationTokenRepository.increment.mockResolvedValue({ affected: 0 } as any);
+
+      await expect(
+        service.verifyPhoneWithCode(createVerifyPhoneWithCodeDto({ phone: '+1234567890', code: '123456' })),
+      ).rejects.toMatchObject({ code: AuthErrorCode.VERIFICATION_TOO_MANY_ATTEMPTS });
+
+      expect(mockUserRepository.update).not.toHaveBeenCalled();
+    });
+
+    it('should reject a code that was sent to a previous number', async () => {
+      mockUserRepository.find.mockResolvedValue([mockUser] as any);
+      mockVerificationTokenRepository.findOne.mockResolvedValue(
+        outstanding({ metadata: { destinationHash: hashDestination('+15550000000') } }),
+      );
+
+      await expect(
+        service.verifyPhoneWithCode(createVerifyPhoneWithCodeDto({ phone: '+1234567890', code: '123456' })),
+      ).rejects.toMatchObject({ code: AuthErrorCode.VERIFICATION_CODE_INVALID });
+
+      expect(mockUserRepository.update).not.toHaveBeenCalled();
+    });
+
+    it('should pick the account whose code matches when several hold the same phone', async () => {
+      const otherHolder = { ...mockUser, id: 456, sub: 'b2c3d4e5-f6a7-4890-8cde-f01234567891' };
+      mockUserRepository.find.mockResolvedValue([otherHolder, mockUser] as any);
+      mockVerificationTokenRepository.findOne
+        .mockResolvedValueOnce(outstanding({ id: 900, userId: 456, code: '654321' })) // other holder's code
+        .mockResolvedValueOnce(outstanding({ id: 456, userId: 123, code: '123456' })); // this user's code
+      mockUserRepository.findOne.mockResolvedValue({ ...mockUser, isPhoneVerified: true } as any);
 
       const result = await service.verifyPhoneWithCode(
         createVerifyPhoneWithCodeDto({ phone: '+1234567890', code: '123456' }),
       );
 
-      // Should match token1 (user 123) because phone matches
       expect(result.message).toBeDefined();
-      expect(mockUserRepository.update).toHaveBeenCalledWith(123, (expect as any).any(Object));
+      expect(mockUserRepository.update).toHaveBeenCalledWith(123, expect.any(Object));
+      // Only the matching code is consumed
+      expect(mockVerificationTokenRepository.update).toHaveBeenCalledTimes(1);
+      expect(mockVerificationTokenRepository.update).toHaveBeenCalledWith(
+        expect.objectContaining({ id: 456 }),
+        expect.objectContaining({ usedAt: expect.any(Date) }),
+      );
+    });
+
+    it('should not verify when another request consumed the code first', async () => {
+      mockUserRepository.find.mockResolvedValue([mockUser] as any);
+      mockVerificationTokenRepository.findOne.mockResolvedValue(outstanding());
+      mockVerificationTokenRepository.update.mockResolvedValue({ affected: 0 } as any);
+
+      await expect(
+        service.verifyPhoneWithCode(createVerifyPhoneWithCodeDto({ phone: '+1234567890', code: '123456' })),
+      ).rejects.toMatchObject({ code: AuthErrorCode.VERIFICATION_CODE_INVALID });
+
+      expect(mockUserRepository.update).not.toHaveBeenCalled();
     });
 
     it('should handle audit service errors gracefully', async () => {
-      mockVerificationTokenRepository.find.mockResolvedValue([mockVerificationToken] as any);
+      mockUserRepository.find.mockResolvedValue([mockUser] as any);
+      mockVerificationTokenRepository.findOne.mockResolvedValue(outstanding());
       mockUserRepository.findOne.mockResolvedValue(mockUser as any);
-      mockVerificationTokenRepository.save.mockResolvedValue(mockVerificationToken as any);
       mockAuditService.recordEvent.mockRejectedValue(new Error('Audit error'));
 
       const result = await service.verifyPhoneWithCode(
@@ -1112,74 +1185,6 @@ describe('PhoneVerificationService', () => {
       expect(mockLogger.error).toHaveBeenCalled();
       expect(result.message).toBeDefined(); // Should still verify
     });
-
-    it('should check expiration using isExpired method if available', async () => {
-      const tokenWithMethod = {
-        ...mockVerificationToken,
-        isExpired: jest.fn().mockReturnValue(true),
-      };
-      mockVerificationTokenRepository.find.mockResolvedValue([tokenWithMethod] as any);
-      mockUserRepository.findOne.mockResolvedValue(mockUser as any);
-
-      try {
-        await service.verifyPhoneWithCode(createVerifyPhoneWithCodeDto({ phone: '+1234567890', code: '123456' }));
-        fail('Should have thrown NAuthException');
-      } catch (error: any) {
-        expect(error.code).toBe(AuthErrorCode.VERIFICATION_CODE_EXPIRED);
-        expect(tokenWithMethod.isExpired).toHaveBeenCalled();
-      }
-    });
-
-    it('should check expiration using expiresAt date if method not available', async () => {
-      const tokenWithoutMethod = {
-        ...mockVerificationToken,
-        expiresAt: new Date(Date.now() - 1000), // Expired
-        isExpired: undefined,
-      };
-      mockVerificationTokenRepository.find.mockResolvedValue([tokenWithoutMethod] as any);
-      mockUserRepository.findOne.mockResolvedValue(mockUser as any);
-
-      try {
-        await service.verifyPhoneWithCode(createVerifyPhoneWithCodeDto({ phone: '+1234567890', code: '123456' }));
-        fail('Should have thrown NAuthException');
-      } catch (error: any) {
-        expect(error.code).toBe(AuthErrorCode.VERIFICATION_CODE_EXPIRED);
-      }
-    });
-
-    it('should check max attempts using method if available', async () => {
-      const tokenWithMethod = {
-        ...mockVerificationToken,
-        maxAttemptsExceeded: jest.fn().mockReturnValue(true),
-      };
-      mockVerificationTokenRepository.find.mockResolvedValue([tokenWithMethod] as any);
-      mockUserRepository.findOne.mockResolvedValue(mockUser as any);
-
-      try {
-        await service.verifyPhoneWithCode(createVerifyPhoneWithCodeDto({ phone: '+1234567890', code: '123456' }));
-        fail('Should have thrown NAuthException');
-      } catch (error: any) {
-        expect(error.code).toBe(AuthErrorCode.VERIFICATION_TOO_MANY_ATTEMPTS);
-        expect(tokenWithMethod.maxAttemptsExceeded).toHaveBeenCalledWith(3);
-      }
-    });
-
-    it('should check max attempts using attempts field if method not available', async () => {
-      const tokenWithoutMethod = {
-        ...mockVerificationToken,
-        attempts: 3,
-        maxAttemptsExceeded: undefined,
-      };
-      mockVerificationTokenRepository.find.mockResolvedValue([tokenWithoutMethod] as any);
-      mockUserRepository.findOne.mockResolvedValue(mockUser as any);
-
-      try {
-        await service.verifyPhoneWithCode(createVerifyPhoneWithCodeDto({ phone: '+1234567890', code: '123456' }));
-        fail('Should have thrown NAuthException');
-      } catch (error: any) {
-        expect(error.code).toBe(AuthErrorCode.VERIFICATION_TOO_MANY_ATTEMPTS);
-      }
-    });
   });
 
   // ============================================================================
@@ -1187,10 +1192,18 @@ describe('PhoneVerificationService', () => {
   // ============================================================================
 
   describe('verifyPhoneWithCodeBySub', () => {
+    /** A fresh copy of the outstanding code, so tests do not share mutations. */
+    const outstanding = (overrides: Record<string, unknown> = {}): any => ({
+      ...mockVerificationToken,
+      attempts: 0,
+      usedAt: null,
+      isExpired: jest.fn().mockReturnValue(false),
+      ...overrides,
+    });
+
     it('should verify phone with valid code by sub', async () => {
       mockUserRepository.findOne.mockResolvedValue(mockUser as any);
-      mockVerificationTokenRepository.findOne.mockResolvedValue(mockVerificationToken as any);
-      mockVerificationTokenRepository.save.mockResolvedValue(mockVerificationToken as any);
+      mockVerificationTokenRepository.findOne.mockResolvedValue(outstanding());
 
       const result = await service.verifyPhoneWithCodeBySub(
         createVerifyPhoneWithCodeBySubDto({ sub: 'user-sub-123', code: '123456' }),
@@ -1249,56 +1262,74 @@ describe('PhoneVerificationService', () => {
       }
     });
 
+    it('should throw NAuthException when there is no outstanding code', async () => {
+      mockUserRepository.findOne.mockResolvedValue(mockUser as any);
+      mockVerificationTokenRepository.findOne.mockResolvedValue(null);
+
+      await expect(
+        service.verifyPhoneWithCodeBySub(createVerifyPhoneWithCodeBySubDto({ sub: 'user-sub-123', code: '123456' })),
+      ).rejects.toMatchObject({ code: AuthErrorCode.VERIFICATION_CODE_INVALID });
+
+      expect(mockVerificationTokenRepository.increment).not.toHaveBeenCalled();
+    });
+
+    it('should find the outstanding code without using the submitted code', async () => {
+      mockUserRepository.findOne.mockResolvedValue(mockUser as any);
+      mockVerificationTokenRepository.findOne.mockResolvedValue(outstanding({ code: '999999' }));
+
+      await expect(
+        service.verifyPhoneWithCodeBySub(
+          Object.assign(createVerifyPhoneWithCodeBySubDto({ sub: 'user-sub-123', code: '123456' }), {
+            challengeSessionId: 7,
+          }),
+        ),
+      ).rejects.toMatchObject({ code: AuthErrorCode.VERIFICATION_CODE_INVALID });
+
+      // A lookup that included the code would never find the token for a wrong guess,
+      // so the guess would never be counted.
+      const where = (mockVerificationTokenRepository.findOne.mock.calls[0][0] as any).where;
+      expect(where).not.toHaveProperty('code');
+      expect(where).toMatchObject({ userId: 123, type: 'phone', challengeSessionId: 7 });
+    });
+
     it('should throw NAuthException for expired code', async () => {
-      const expiredToken = {
-        ...mockVerificationToken,
-        expiresAt: new Date(Date.now() - 1000),
-        isExpired: jest.fn().mockReturnValue(true),
-      };
       mockUserRepository.findOne.mockResolvedValue(mockUser as any);
-      mockVerificationTokenRepository.findOne.mockResolvedValue(expiredToken as any);
+      mockVerificationTokenRepository.findOne.mockResolvedValue(
+        outstanding({ expiresAt: new Date(Date.now() - 1000), isExpired: jest.fn().mockReturnValue(true) }),
+      );
 
-      try {
-        await service.verifyPhoneWithCodeBySub(
-          createVerifyPhoneWithCodeBySubDto({ sub: 'user-sub-123', code: '123456' }),
-        );
-        fail('Should have thrown NAuthException');
-      } catch (error: any) {
-        expect(error).toBeInstanceOf(NAuthException);
-        expect(error.code).toBe(AuthErrorCode.VERIFICATION_CODE_EXPIRED);
-      }
+      await expect(
+        service.verifyPhoneWithCodeBySub(createVerifyPhoneWithCodeBySubDto({ sub: 'user-sub-123', code: '123456' })),
+      ).rejects.toMatchObject({ code: AuthErrorCode.VERIFICATION_CODE_EXPIRED });
     });
 
-    it('should throw NAuthException after max attempts', async () => {
-      const exhaustedToken = {
-        ...mockVerificationToken,
-        attempts: 3,
-        isExpired: jest.fn().mockReturnValue(false),
-        maxAttemptsExceeded: jest.fn().mockReturnValue(true),
-      };
+    it('should check expiration using expiresAt date if method not available', async () => {
       mockUserRepository.findOne.mockResolvedValue(mockUser as any);
-      mockVerificationTokenRepository.findOne.mockResolvedValue(exhaustedToken as any);
+      mockVerificationTokenRepository.findOne.mockResolvedValue(
+        outstanding({ expiresAt: new Date(Date.now() - 1000), isExpired: undefined }),
+      );
 
-      try {
-        await service.verifyPhoneWithCodeBySub(
-          createVerifyPhoneWithCodeBySubDto({ sub: 'user-sub-123', code: '123456' }),
-        );
-        fail('Should have thrown NAuthException');
-      } catch (error: any) {
-        expect(error).toBeInstanceOf(NAuthException);
-        expect(error.code).toBe(AuthErrorCode.VERIFICATION_TOO_MANY_ATTEMPTS);
-      }
+      await expect(
+        service.verifyPhoneWithCodeBySub(createVerifyPhoneWithCodeBySubDto({ sub: 'user-sub-123', code: '123456' })),
+      ).rejects.toMatchObject({ code: AuthErrorCode.VERIFICATION_CODE_EXPIRED });
     });
 
-    it('should increment attempts on invalid code', async () => {
-      const tokenWithWrongCode = {
-        ...mockVerificationToken,
-        code: '999999', // Different code
-        attempts: 0,
-      };
+    it('should refuse even the correct code once the code has no attempts left', async () => {
       mockUserRepository.findOne.mockResolvedValue(mockUser as any);
-      mockVerificationTokenRepository.findOne.mockResolvedValue(tokenWithWrongCode as any);
-      mockVerificationTokenRepository.save.mockResolvedValue(tokenWithWrongCode as any);
+      mockVerificationTokenRepository.findOne.mockResolvedValue(outstanding({ attempts: 3 }));
+      // The conditional increment matches no row: the attempt limit is already reached
+      mockVerificationTokenRepository.increment.mockResolvedValue({ affected: 0 } as any);
+
+      await expect(
+        service.verifyPhoneWithCodeBySub(createVerifyPhoneWithCodeBySubDto({ sub: 'user-sub-123', code: '123456' })),
+      ).rejects.toMatchObject({ code: AuthErrorCode.VERIFICATION_TOO_MANY_ATTEMPTS });
+
+      expect(mockUserRepository.update).not.toHaveBeenCalled();
+    });
+
+    it('should count the attempt before comparing, with a conditional increment', async () => {
+      mockUserRepository.findOne.mockResolvedValue(mockUser as any);
+      mockVerificationTokenRepository.findOne.mockResolvedValue(outstanding({ code: '999999' }));
 
       try {
         await service.verifyPhoneWithCodeBySub(
@@ -1307,24 +1338,65 @@ describe('PhoneVerificationService', () => {
         fail('Should have thrown NAuthException');
       } catch (error: any) {
         expect(error.code).toBe(AuthErrorCode.VERIFICATION_CODE_INVALID);
-        expect(mockVerificationTokenRepository.save).toHaveBeenCalledWith(
-          (expect as any).objectContaining({
-            attempts: 1, // Incremented
-          }),
-        );
+        expect(error.details).toMatchObject({ attemptsRemaining: 2 });
+        const [criteria, column, amount] = mockVerificationTokenRepository.increment.mock.calls[0] as any[];
+        expect(criteria.id).toBe(456);
+        expect(criteria.attempts).toEqual(LessThan(3));
+        expect(column).toBe('attempts');
+        expect(amount).toBe(1);
         expect(mockAuditService.recordEvent).toHaveBeenCalledWith(
-          (expect as any).objectContaining({
-            eventType: (expect as any).any(String),
+          expect.objectContaining({
+            eventType: expect.any(String),
             eventStatus: 'FAILURE',
           }),
         );
       }
     });
 
+    it('should never log the submitted code', async () => {
+      mockUserRepository.findOne.mockResolvedValue(mockUser as any);
+      mockVerificationTokenRepository.findOne.mockResolvedValue(null);
+
+      await expect(
+        service.verifyPhoneWithCodeBySub(createVerifyPhoneWithCodeBySubDto({ sub: 'user-sub-123', code: '731946' })),
+      ).rejects.toBeInstanceOf(NAuthException);
+
+      const logged = [mockLogger.log, mockLogger.warn, mockLogger.debug, mockLogger.error]
+        .flatMap((fn) => fn.mock.calls)
+        .map((call) => JSON.stringify(call))
+        .join('\n');
+      expect(logged).not.toContain('731946');
+    });
+
+    it('should reject a code that was sent to a previous number', async () => {
+      mockUserRepository.findOne.mockResolvedValue(mockUser as any);
+      mockVerificationTokenRepository.findOne.mockResolvedValue(
+        outstanding({ metadata: { destinationHash: hashDestination('+15550000000') } }),
+      );
+
+      await expect(
+        service.verifyPhoneWithCodeBySub(createVerifyPhoneWithCodeBySubDto({ sub: 'user-sub-123', code: '123456' })),
+      ).rejects.toMatchObject({ code: AuthErrorCode.VERIFICATION_CODE_INVALID });
+
+      expect(mockVerificationTokenRepository.increment).not.toHaveBeenCalled();
+      expect(mockUserRepository.update).not.toHaveBeenCalled();
+    });
+
+    it('should not verify when another request consumed the code first', async () => {
+      mockUserRepository.findOne.mockResolvedValue(mockUser as any);
+      mockVerificationTokenRepository.findOne.mockResolvedValue(outstanding());
+      mockVerificationTokenRepository.update.mockResolvedValue({ affected: 0 } as any);
+
+      await expect(
+        service.verifyPhoneWithCodeBySub(createVerifyPhoneWithCodeBySubDto({ sub: 'user-sub-123', code: '123456' })),
+      ).rejects.toMatchObject({ code: AuthErrorCode.VERIFICATION_CODE_INVALID });
+
+      expect(mockUserRepository.update).not.toHaveBeenCalled();
+    });
+
     it('should handle audit service errors gracefully', async () => {
       mockUserRepository.findOne.mockResolvedValue(mockUser as any);
-      mockVerificationTokenRepository.findOne.mockResolvedValue(mockVerificationToken as any);
-      mockVerificationTokenRepository.save.mockResolvedValue(mockVerificationToken as any);
+      mockVerificationTokenRepository.findOne.mockResolvedValue(outstanding());
       mockAuditService.recordEvent.mockRejectedValue(new Error('Audit error'));
 
       const result = await service.verifyPhoneWithCodeBySub(
@@ -1333,82 +1405,6 @@ describe('PhoneVerificationService', () => {
 
       expect(mockLogger.error).toHaveBeenCalled();
       expect(result.message).toBeDefined(); // Should still verify
-    });
-
-    it('should check expiration using isExpired method if available', async () => {
-      const tokenWithMethod = {
-        ...mockVerificationToken,
-        isExpired: jest.fn().mockReturnValue(true),
-      };
-      mockUserRepository.findOne.mockResolvedValue(mockUser as any);
-      mockVerificationTokenRepository.findOne.mockResolvedValue(tokenWithMethod as any);
-
-      try {
-        await service.verifyPhoneWithCodeBySub(
-          createVerifyPhoneWithCodeBySubDto({ sub: 'user-sub-123', code: '123456' }),
-        );
-        fail('Should have thrown NAuthException');
-      } catch (error: any) {
-        expect(error.code).toBe(AuthErrorCode.VERIFICATION_CODE_EXPIRED);
-        expect(tokenWithMethod.isExpired).toHaveBeenCalled();
-      }
-    });
-
-    it('should check expiration using expiresAt date if method not available', async () => {
-      const tokenWithoutMethod = {
-        ...mockVerificationToken,
-        expiresAt: new Date(Date.now() - 1000), // Expired
-        isExpired: undefined,
-      };
-      mockUserRepository.findOne.mockResolvedValue(mockUser as any);
-      mockVerificationTokenRepository.findOne.mockResolvedValue(tokenWithoutMethod as any);
-
-      try {
-        await service.verifyPhoneWithCodeBySub(
-          createVerifyPhoneWithCodeBySubDto({ sub: 'user-sub-123', code: '123456' }),
-        );
-        fail('Should have thrown NAuthException');
-      } catch (error: any) {
-        expect(error.code).toBe(AuthErrorCode.VERIFICATION_CODE_EXPIRED);
-      }
-    });
-
-    it('should check max attempts using method if available', async () => {
-      const tokenWithMethod = {
-        ...mockVerificationToken,
-        maxAttemptsExceeded: jest.fn().mockReturnValue(true),
-      };
-      mockUserRepository.findOne.mockResolvedValue(mockUser as any);
-      mockVerificationTokenRepository.findOne.mockResolvedValue(tokenWithMethod as any);
-
-      try {
-        await service.verifyPhoneWithCodeBySub(
-          createVerifyPhoneWithCodeBySubDto({ sub: 'user-sub-123', code: '123456' }),
-        );
-        fail('Should have thrown NAuthException');
-      } catch (error: any) {
-        expect(error.code).toBe(AuthErrorCode.VERIFICATION_TOO_MANY_ATTEMPTS);
-        expect(tokenWithMethod.maxAttemptsExceeded).toHaveBeenCalledWith(3);
-      }
-    });
-
-    it('should check max attempts using attempts field if method not available', async () => {
-      const tokenWithoutMethod = {
-        ...mockVerificationToken,
-        attempts: 3,
-        maxAttemptsExceeded: undefined,
-      };
-      mockUserRepository.findOne.mockResolvedValue(mockUser as any);
-      mockVerificationTokenRepository.findOne.mockResolvedValue(tokenWithoutMethod as any);
-
-      try {
-        await service.verifyPhoneWithCodeBySub(
-          createVerifyPhoneWithCodeBySubDto({ sub: 'user-sub-123', code: '123456' }),
-        );
-        fail('Should have thrown NAuthException');
-      } catch (error: any) {
-        expect(error.code).toBe(AuthErrorCode.VERIFICATION_TOO_MANY_ATTEMPTS);
-      }
     });
   });
 

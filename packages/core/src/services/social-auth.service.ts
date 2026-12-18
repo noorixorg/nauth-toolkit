@@ -1,4 +1,4 @@
-import { Repository } from 'typeorm';
+import { EntityManager, Repository } from 'typeorm';
 import { IUser, ISocialAccount } from '../interfaces/entities.interface';
 import { BaseUser, BaseSocialAccount } from '../entities';
 import { AuthService } from './auth.service';
@@ -22,6 +22,7 @@ import {
   SetPasswordForSocialUserResponseDTO,
 } from '../dto/social-auth.dto';
 import { ensureValidatedDto } from '../utils/dto-validator';
+import { RepositoryScope, existsLocked, unscoped } from './caller-liveness';
 
 /**
  * Social Auth Service
@@ -350,6 +351,7 @@ export class SocialAuthService {
    * @param providerId - Provider user ID
    * @param providerEmail - Provider email
    * @param metadata - Optional raw profile data
+   * @param scope - Repository scope, when the write is part of a caller's transaction
    * @internal - For use by BaseSocialAuthProviderService
    */
   async createOrUpdateSocialAccount(
@@ -358,18 +360,22 @@ export class SocialAuthService {
     providerId: string,
     providerEmail?: string | null,
     metadata?: Record<string, unknown>,
+    scope: RepositoryScope = unscoped,
   ): Promise<void> {
-    const existingAccount = await this.findSocialAccountByUser(userId, provider);
+    const accounts = scope(this.socialAccountRepository);
+    const existingAccount = (await accounts.findOne({ where: { userId, provider } })) as ISocialAccount | null;
 
     if (existingAccount) {
-      // Update existing account
-      existingAccount.providerEmail = providerEmail || null;
-      existingAccount.lastUsedAt = new Date();
-      existingAccount.metadata = metadata || null;
-      await this.socialAccountRepository.save(existingAccount);
+      // Update existing account. Only the columns that change: saving the copy read above would
+      // re-create a link that was removed in between.
+      await accounts.update({ id: existingAccount.id }, {
+        providerEmail: providerEmail || null,
+        lastUsedAt: new Date(),
+        metadata: metadata || null,
+      } as Record<string, unknown>);
     } else {
       // Create new account
-      const socialAccount = this.socialAccountRepository.create({
+      const socialAccount = accounts.create({
         userId,
         provider,
         providerId,
@@ -379,33 +385,118 @@ export class SocialAuthService {
         metadata: metadata || null,
       });
 
-      await this.socialAccountRepository.save(socialAccount);
+      if (scope !== unscoped) {
+        // Inside a transaction a failed insert aborts it, so there is nothing to recover from.
+        await accounts.save(socialAccount);
+      } else {
+        try {
+          await accounts.save(socialAccount);
+        } catch (error) {
+          // A parallel login by the same person may have saved this link first. That is the
+          // outcome we wanted; anything else is a real failure.
+          const saved = (await accounts.findOne({
+            where: { userId, provider, providerId },
+          })) as ISocialAccount | null;
+          if (!saved) {
+            throw error;
+          }
+        }
+      }
     }
 
     // Update user's social auth flags
+    await this.updateUserSocialFlags(userId, scope);
+  }
+
+  /**
+   * Record that an existing link was just used to sign in.
+   *
+   * Updates the link and nothing else, so a link that was removed after the sign-in found it
+   * (the account was claimed, or the user unlinked it) is not created again.
+   *
+   * @param userId - User ID (internal) the link belongs to
+   * @param provider - Provider name
+   * @param providerId - Provider user ID
+   * @param providerEmail - Email the provider reported on this sign-in
+   * @param metadata - Optional raw profile data
+   * @returns Whether the link still exists
+   * @internal - For use by BaseSocialAuthProviderService
+   */
+  async touchSocialAccount(
+    userId: number,
+    provider: string,
+    providerId: string,
+    providerEmail?: string | null,
+    metadata?: Record<string, unknown>,
+  ): Promise<boolean> {
+    const result = await this.socialAccountRepository.update({ userId, provider, providerId }, {
+      providerEmail: providerEmail || null,
+      lastUsedAt: new Date(),
+      metadata: metadata || null,
+    } as Record<string, unknown>);
+    if (!result.affected) {
+      return false;
+    }
+
+    // Keep the user's provider flags in step with the links that exist, as every sign-in has
+    // always done.
     await this.updateUserSocialFlags(userId);
+    return true;
+  }
+
+  /**
+   * Confirm a provider identity is still linked to a user, once any change to the account that
+   * is in progress has finished.
+   *
+   * The user row is read under a shared lock first. A claim of the account takes that row
+   * before it removes anything, so this waits for a claim that is mid-transaction and then sees
+   * its result, instead of reading the link a moment before it is deleted.
+   *
+   * @param userId - User ID (internal)
+   * @param provider - Provider name
+   * @param providerId - Provider user ID
+   * @returns Whether the link exists
+   * @internal - For use by BaseSocialAuthProviderService
+   */
+  async isStillLinked(userId: number, provider: string, providerId: string): Promise<boolean> {
+    const manager = this.userRepository.manager as EntityManager | undefined;
+    if (typeof manager?.transaction !== 'function') {
+      return (await this.socialAccountRepository.findOne({ where: { userId, provider, providerId } })) !== null;
+    }
+
+    return await manager.transaction(async (trx) => {
+      const userExists = await existsLocked(trx.getRepository<BaseUser>(this.userRepository.target), { id: userId });
+      if (!userExists) {
+        return false;
+      }
+      return await existsLocked(trx.getRepository<BaseSocialAccount>(this.socialAccountRepository.target), {
+        userId,
+        provider,
+        providerId,
+      });
+    });
   }
 
   /**
    * Update user's social authentication flags
    *
    * @param userId - User ID (internal)
+   * @param scope - Repository scope, when the write is part of a caller's transaction
    * @internal - For use by BaseSocialAuthProviderService
    */
-  async updateUserSocialFlags(userId: number): Promise<void> {
-    const socialAccounts = (await this.socialAccountRepository.find({
+  async updateUserSocialFlags(userId: number, scope: RepositoryScope = unscoped): Promise<void> {
+    const socialAccounts = (await scope(this.socialAccountRepository).find({
       where: { userId },
     })) as ISocialAccount[];
 
     const providers = socialAccounts?.map((account) => account.provider) || [];
     const hasSocialAuth = socialAccounts && socialAccounts.length > 0;
 
-    // Use save() instead of update() to ensure TypeORM properly serializes simple-array fields
-    const user = await this.userRepository.findOne({ where: { id: userId } });
-    if (user) {
-      user.hasSocialAuth = hasSocialAuth;
-      user.socialProviders = providers.length > 0 ? providers : null;
-      await this.userRepository.save(user);
-    }
+    // Write these two columns and no others. Saving the whole row would write back a copy read
+    // a moment earlier, and so undo a password change or an account claim that landed in between.
+    await scope(this.userRepository).update(
+      { id: userId },
+      { hasSocialAuth, socialProviders: providers.length > 0 ? providers : null },
+    );
   }
 }

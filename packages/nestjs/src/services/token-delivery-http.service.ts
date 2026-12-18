@@ -149,7 +149,8 @@ export class TokenDeliveryHttpService {
    * @param accessToken - Access token used to align CSRF cookie lifetime
    */
   setCsrfCookie(res: unknown, accessToken: string): void {
-    if (!this.csrfService || !this.config.security?.csrf) {
+    // On by default: an application that never wrote a `security.csrf` block is still protected.
+    if (!this.csrfService || !this.csrfService.isEnabled()) {
       return;
     }
 
@@ -171,6 +172,40 @@ export class TokenDeliveryHttpService {
       ...csrfCookieOptions,
       maxAge: accessMaxAgeMs > 0 ? accessMaxAgeMs : undefined,
     });
+  }
+
+  /**
+   * Give a cookie-authenticated browser a CSRF cookie when it has none.
+   *
+   * Login and refresh issue the CSRF cookie, so a session that started before CSRF was enforced,
+   * or whose CSRF cookie was lost, would have every write refused until its next refresh. Meant
+   * for safe requests only, and never replaces a token the browser already holds.
+   *
+   * @param req - HTTP request (only `cookies` is read)
+   * @param res - HTTP response
+   * @returns `true` when a cookie was set
+   */
+  ensureCsrfCookie(req: unknown, res: unknown): boolean {
+    if (!this.csrfService || !this.csrfService.isEnabled()) {
+      return false;
+    }
+
+    const cookies = (req as { cookies?: Record<string, string | undefined> } | undefined)?.cookies;
+    if (!cookies) {
+      return false;
+    }
+
+    const hasAuthCookie = Boolean(
+      cookies[getAccessTokenCookieName(this.config)] || cookies[getRefreshTokenCookieName(this.config)],
+    );
+    const csrfCookieName = this.csrfService.getCookieName();
+    if (!hasAuthCookie || cookies[csrfCookieName]) {
+      return false;
+    }
+
+    const setCookie = this.getSetCookieFn(res);
+    setCookie(csrfCookieName, this.csrfService.generateToken(), { ...this.csrfService.getCookieOptions() });
+    return true;
   }
 
   // ============================================================================

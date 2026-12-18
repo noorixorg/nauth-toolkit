@@ -138,7 +138,7 @@ export class ChallengeService {
         // This ensures sessions created with old config values are updated
         if (session.maxAttempts !== currentMaxAttempts) {
           session.maxAttempts = currentMaxAttempts;
-          await this.challengeSessionRepository.save(session);
+          await this.challengeSessionRepository.update({ id: session.id }, { maxAttempts: currentMaxAttempts });
           this.logger?.debug?.(
             `Updated maxAttempts for existing session: user=${user.sub}, old=${session.maxAttempts}, new=${currentMaxAttempts}`,
           );
@@ -463,10 +463,20 @@ export class ChallengeService {
   async validateAndConsumeSession(sessionToken: string, expectedChallenge: AuthChallenge): Promise<IChallengeSession> {
     const session = await this.validateSession(sessionToken, expectedChallenge);
 
-    // Mark session as completed
+    // Mark session as completed, but only if it is still there and still open. Saving the copy
+    // read above would re-create a session deleted in between (as happens when the account is
+    // claimed by the owner of its email) and would let two requests complete the same session.
+    const completedAt = new Date();
+    const consumed = await this.challengeSessionRepository.update(
+      { id: session.id, isCompleted: false },
+      { isCompleted: true, completedAt },
+    );
+    if (!consumed.affected) {
+      this.logger?.warn?.(`Challenge session was completed or removed while it was being answered: id=${session.id}`);
+      throw new NAuthException(AuthErrorCode.CHALLENGE_INVALID, 'Invalid or expired challenge session');
+    }
     session.isCompleted = true;
-    session.completedAt = new Date();
-    await this.challengeSessionRepository.save(session);
+    session.completedAt = completedAt;
 
     const user = session.user;
     if (!user) {
@@ -646,6 +656,25 @@ export class ChallengeService {
     }
 
     return deletedCount;
+  }
+
+  /**
+   * Delete one challenge session by its token.
+   *
+   * Used to withdraw a challenge that was issued on the strength of a credential which turned
+   * out to be no longer valid.
+   *
+   * @param sessionToken - Token of the challenge session to delete
+   * @returns True when a session was deleted
+   *
+   * @example
+   * ```typescript
+   * await challengeService.discardSession('session-token-123');
+   * ```
+   */
+  async discardSession(sessionToken: string): Promise<boolean> {
+    const result = await this.challengeSessionRepository.delete({ sessionToken });
+    return (result.affected || 0) > 0;
   }
 
   // ============================================================================

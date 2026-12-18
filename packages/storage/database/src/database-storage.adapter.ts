@@ -294,11 +294,37 @@ export class DatabaseStorageAdapter implements StorageAdapter {
    * Uses TypeORM transaction with pessimistic locking for thread-safety
    * Automatically resets to 1 if the record is expired (treats as new window)
    *
+   * Two requests that create the same counter at once both find no row to lock, so the slower
+   * insert fails on the unique key (on MySQL one of them can instead be picked as a deadlock
+   * victim). By then the row exists, so the increment is tried again and takes the locked
+   * update path, instead of failing a request that did nothing wrong.
+   *
    * @param key - The key to increment
    * @param ttlSeconds - Optional TTL in seconds to set when creating a new record (defaults to 24 hours)
    * @returns The new value after incrementing
+   * @throws The underlying database error if the increment still fails after the retries
    */
   async incr(key: string, ttlSeconds?: number): Promise<number> {
+    const maxTries = 3;
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await this.incrOnce(key, ttlSeconds);
+      } catch (error) {
+        if (attempt >= maxTries) {
+          throw error;
+        }
+      }
+    }
+  }
+
+  /**
+   * One attempt at incrementing a counter, in its own transaction.
+   *
+   * @param key - The key to increment
+   * @param ttlSeconds - Optional TTL in seconds to set when creating a new record
+   * @returns The new value after incrementing
+   */
+  private async incrOnce(key: string, ttlSeconds?: number): Promise<number> {
     const repo = this.getRepositoryForKey(key);
     return await repo.manager.transaction(async (transactionalEntityManager) => {
       // Lock the row for update to ensure atomicity

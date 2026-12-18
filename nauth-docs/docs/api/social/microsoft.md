@@ -159,7 +159,7 @@ The redirect flow reads the verified ID token rather than a userinfo endpoint, b
 
 ### Email trust
 
-`verified` gates email-based auto-linking in the core social base class, where a true value both links to an existing account by email and promotes that account's verified flag. Microsoft emits no `email_verified` claim, so this provider derives it:
+`verified` gates email-based auto-linking: only a true value links to an existing account by email. See [account linking](/docs/guides/social/how-social-login-works#account-linking). Microsoft emits no `email_verified` claim, so this provider derives it:
 
 | Account type | `verified` |
 | --- | --- |
@@ -168,6 +168,8 @@ The redirect flow reads the verified ID token rather than a userinfo endpoint, b
 | Work/school without `xms_edov` | `false` — no auto-link |
 
 `xms_edov` is an optional claim that must be switched on in the app registration's token configuration. Without it a work account will not merge into an existing local account with the same email, because a tenant administrator can set a user's email to a domain they do not own.
+
+An account created from an unverified email starts with `isEmailVerified: false`. Where `signup.verificationMethod` is `'email'` or `'both'`, the login then returns a `VERIFY_EMAIL` challenge, as it does for any [unverified provider email](/docs/guides/social/how-social-login-works#challenges-after-social-login).
 
 ## Related
 

@@ -114,8 +114,16 @@ export class TokenVerifierService implements ITokenVerifierService {
       this.logger?.debug?.('[TokenVerifier] Verifying Facebook token with Graph API');
 
       // Step 1: Verify token with debug_token endpoint
-      const debugUrl = `https://graph.facebook.com/debug_token?input_token=${accessToken}&access_token=${appId}|${appSecret}`;
-      const debugResponse = await fetch(debugUrl);
+      //
+      // SECURITY: the token comes from the client and must be URL-encoded. Interpolated raw,
+      // a value such as `TOKEN_B&input_token=TOKEN_A` added its own query parameters, and the
+      // Graph API uses the last of a repeated parameter. This step then inspected TOKEN_A (a
+      // token for this app) while step 2 read the profile of TOKEN_B (anyone's token for any
+      // other app), defeating the app check below and returning another person's email.
+      const debugUrl = new URL('https://graph.facebook.com/debug_token');
+      debugUrl.searchParams.set('input_token', accessToken);
+      debugUrl.searchParams.set('access_token', `${appId}|${appSecret}`);
+      const debugResponse = await fetch(debugUrl.toString());
 
       if (!debugResponse.ok) {
         throw new NAuthException(AuthErrorCode.SOCIAL_TOKEN_INVALID, 'Facebook token validation failed');
@@ -133,15 +141,22 @@ export class TokenVerifierService implements ITokenVerifierService {
         throw new NAuthException(AuthErrorCode.SOCIAL_TOKEN_INVALID, 'Token does not belong to this app');
       }
 
-      // Step 2: Get user profile
-      const profileUrl = `https://graph.facebook.com/me?fields=id,email,first_name,last_name,picture&access_token=${accessToken}`;
-      const profileResponse = await fetch(profileUrl);
+      // Step 2: Get user profile (token URL-encoded for the same reason as above)
+      const profileUrl = new URL('https://graph.facebook.com/me');
+      profileUrl.searchParams.set('fields', 'id,email,first_name,last_name,picture');
+      profileUrl.searchParams.set('access_token', accessToken);
+      const profileResponse = await fetch(profileUrl.toString());
 
       if (!profileResponse.ok) {
         throw new NAuthException(AuthErrorCode.SOCIAL_TOKEN_INVALID, 'Failed to fetch Facebook user profile');
       }
 
       const profile = (await profileResponse.json()) as FacebookUserProfileResponse;
+
+      // The profile must belong to the user the inspected token was issued to
+      if (debugData.data.user_id && String(debugData.data.user_id) !== String(profile.id)) {
+        throw new NAuthException(AuthErrorCode.SOCIAL_TOKEN_INVALID, 'Token does not belong to this user');
+      }
 
       this.logger?.log?.(`[TokenVerifier] Facebook token verified (secure): ${profile.email || profile.id}`);
 

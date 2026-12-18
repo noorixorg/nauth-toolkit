@@ -44,6 +44,12 @@ export class CsrfHandler {
       return;
     }
 
+    // Explicitly switched off with security.csrf.enabled = false
+    if (this.config.security?.csrf?.enabled === false) {
+      await next();
+      return;
+    }
+
     // ============================================================================
     // IMPORTANT: Never generate CSRF cookies on CORS preflight (OPTIONS)
     // ============================================================================

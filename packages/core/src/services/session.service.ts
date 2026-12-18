@@ -1,3 +1,4 @@
+import * as crypto from 'crypto';
 import { ISession, IUser } from '../interfaces/entities.interface';
 import { Repository, LessThan, MoreThan, In } from 'typeorm';
 import { BaseSession } from '../entities';
@@ -987,6 +988,87 @@ export class SessionService {
   async isRefreshTokenUsed(tokenHash: string): Promise<boolean> {
     const key = `used-token:${tokenHash}`;
     return await this.storageAdapter.exists(key);
+  }
+
+  /**
+   * Remember what a refresh token was rotated into, for a short grace period.
+   *
+   * Rotation makes the old refresh token useless at once, which is the point of it. But two
+   * browser tabs can send the same token at the same moment, and a client can lose the response
+   * and retry. For those, {@link findRotationResult} returns the tokens the first request was
+   * given, so every holder of the old token ends up with the same new one. After the grace
+   * period the old token is simply refused.
+   *
+   * The stored value is encrypted with a key derived from the old refresh token itself, which
+   * the server does not keep. Reading the store is therefore not enough to obtain the tokens.
+   *
+   * @param oldRefreshToken - The refresh token that was just rotated out
+   * @param result - Tokens issued in exchange for it
+   * @param ttlSeconds - Grace period. Zero or less stores nothing.
+   *
+   * @example
+   * ```typescript
+   * await sessionService.rememberRotation(oldRefreshToken, newTokens, 30);
+   * ```
+   */
+  async rememberRotation(oldRefreshToken: string, result: Record<string, unknown>, ttlSeconds: number): Promise<void> {
+    if (ttlSeconds <= 0) {
+      return;
+    }
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv('aes-256-gcm', this.rotationCipherKey(oldRefreshToken), iv);
+    const body = Buffer.concat([cipher.update(JSON.stringify(result), 'utf8'), cipher.final()]);
+    const sealed = [iv, cipher.getAuthTag(), body].map((part) => part.toString('base64url')).join('.');
+    await this.storageAdapter.set(this.rotationKey(oldRefreshToken), sealed, ttlSeconds);
+  }
+
+  /**
+   * Look up the tokens a refresh token was rotated into moments ago.
+   *
+   * @param oldRefreshToken - A refresh token that is no longer the session's current one
+   * @returns The tokens issued in exchange for it, or null once the grace period has passed
+   *
+   * @example
+   * ```typescript
+   * const sameTokens = await sessionService.findRotationResult<TokenResponse>(oldRefreshToken);
+   * ```
+   */
+  async findRotationResult<T>(oldRefreshToken: string): Promise<T | null> {
+    const sealed = await this.storageAdapter.get(this.rotationKey(oldRefreshToken));
+    if (!sealed) {
+      return null;
+    }
+    try {
+      const [iv, tag, body] = sealed.split('.').map((part) => Buffer.from(part, 'base64url'));
+      const decipher = crypto.createDecipheriv('aes-256-gcm', this.rotationCipherKey(oldRefreshToken), iv);
+      decipher.setAuthTag(tag);
+      const plain = Buffer.concat([decipher.update(body), decipher.final()]).toString('utf8');
+      return JSON.parse(plain) as T;
+    } catch {
+      // Unreadable entry: treat as absent, so the token is handled as a plain replay
+      return null;
+    }
+  }
+
+  /**
+   * Storage key for a rotated refresh token.
+   *
+   * @param refreshToken - Refresh token that was rotated out
+   * @returns Key derived from the token's SHA-256 hash
+   */
+  private rotationKey(refreshToken: string): string {
+    return `refresh-successor:${crypto.createHash('sha256').update(refreshToken).digest('hex')}`;
+  }
+
+  /**
+   * Encryption key for a rotation entry. Derived from the token itself and unrelated to the
+   * storage key, so it cannot be worked out from what is stored.
+   *
+   * @param refreshToken - Refresh token that was rotated out
+   * @returns 32-byte key
+   */
+  private rotationCipherKey(refreshToken: string): Buffer {
+    return crypto.createHmac('sha256', refreshToken).update('nauth:refresh-successor').digest();
   }
 
   /**

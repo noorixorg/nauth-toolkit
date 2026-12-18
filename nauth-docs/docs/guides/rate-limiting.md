@@ -75,9 +75,12 @@ Control how often users can request and attempt email/SMS verification codes:
 | `resendDelay` | `number` | `60` | Minimum seconds before an unused code can be resent |
 | `rateLimitMax` | `number` | `3` | Max codes per `rateLimitWindow` |
 | `rateLimitWindow` | `number` | `3600` | Window (seconds) for code sending limit |
+| `maxAttempts` | `number` | `3` | Wrong guesses allowed per code. After that the code is dead and a new one must be requested |
 | `maxAttemptsPerUser` | `number` | `10` | Max wrong-code attempts per user |
 | `maxAttemptsPerIP` | `number` | `20` | Max wrong-code attempts per IP |
 | `attemptWindow` | `number` | `3600` | Window (seconds) for attempt limits |
+
+A code only verifies the address it was sent to. If the email or phone on the account changes, codes sent to the previous address stop working and a new code can be requested at once.
 
 :::tip[Resend delay vs rate limit]
 `resendDelay` is a cooldown that holds back an outstanding (unused) code; an already-used code does not block the next send. `rateLimitMax` + `rateLimitWindow` is the total cap over a time period. Both work together.
@@ -107,6 +110,8 @@ Prevent password reset flooding:
 | `maxAttempts` | `number` | `3` | Max wrong-code attempts per code |
 | `expiresIn` | `number` | `900` | Code expiry (seconds) |
 
+MFA codes have their own per-user limit, `mfa.maxAttemptsPerUser` (default 10) per `mfa.attemptWindow` (default 3600 seconds). See [Configuration > Verification attempts](/docs/concepts/configuration#verification-attempts).
+
 ## Step 4: Handle Rate Limit Errors
 
 Rate limit errors include `retryAfter` in the response details. Use this to show countdown timers in your frontend:
@@ -133,6 +138,7 @@ Rate limit errors include `retryAfter` in the response details. Use this to show
 | `RATE_LIMIT_SMS` | 429 | Too many SMS verification code requests |
 | `RATE_LIMIT_RESEND` | 429 | Resend delay not elapsed |
 | `RATE_LIMIT_PASSWORD_RESET` | 429 | Too many password reset requests |
+| `VERIFY_TOO_MANY_ATTEMPTS` | 400 | Too many wrong verification or MFA codes |
 
 ### Frontend Error Handling
 

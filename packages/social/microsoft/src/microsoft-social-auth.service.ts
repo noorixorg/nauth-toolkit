@@ -379,12 +379,10 @@ export class MicrosoftSocialAuthService extends BaseSocialAuthProviderService im
   /**
    * Find or create the local user, refusing to auto-link on an unproven email.
    *
-   * The base class links a social identity to an existing account when
-   * `existingUser.isEmailVerified || profile.verified` — so reporting `verified: false` is
-   * NOT on its own enough to prevent linking: any already-verified local account is still
-   * matched by email. That is exactly the nOAuth path, because a tenant administrator
-   * controls the `email` claim for users in their own directory and can set it to a domain
-   * they do not own.
+   * A tenant administrator controls the `email` claim for users in their own directory and can
+   * set it to a domain they do not own (the nOAuth path). The base class already refuses to
+   * link when `profile.verified` is not true; turning auto-link off here keeps that guarantee
+   * explicit for the provider that needs it most.
    *
    * So when the email is unproven, auto-linking is disabled outright for this attempt: a new
    * account is created, or EMAIL_EXISTS is thrown when the address is already taken. The user

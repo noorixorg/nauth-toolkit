@@ -56,6 +56,13 @@ export function createFindAccount(
       return undefined;
     }
 
+    // An administrator disables an account by locking it (`disableUser`), so a lock that is
+    // still in force counts as disabled here too. Without this a disabled user's relying-party
+    // sessions and refresh tokens kept working. A null `lockedUntil` is a permanent lock.
+    if (user.isLocked && (!user.lockedUntil || new Date(user.lockedUntil).getTime() > Date.now())) {
+      return undefined;
+    }
+
     return {
       accountId: user.sub,
       async claims(_use: string, scope: string): Promise<AccountClaims> {

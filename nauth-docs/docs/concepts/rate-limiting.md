@@ -18,6 +18,7 @@ nauth-toolkit implements rate limiting at multiple layers to protect against bru
 | **Password reset rate limit** | Prevent reset abuse | Requests per user | Sliding window |
 | **Verification code sending** | Prevent SMS/email bombing | Codes sent per user | Sliding window |
 | **Verification attempt throttling** | Prevent code guessing | Attempts per user/IP | Sliding window |
+| **MFA attempt limit** | Prevent guessing an MFA code across sign-ins | Failed MFA verifications per user | Fixed window |
 | **Token refresh locking** | Prevent concurrent refresh abuse | Per session | Distributed lock |
 | **Resend delay** | Prevent rapid code resending | Per user | Fixed cooldown |
 
@@ -105,6 +106,8 @@ Time    Event                    Counter  TTL     Status
 
 ### Verification Attempt Throttling
 
+**Per code** --- each code allows `maxAttempts` wrong guesses (default 3). The count is kept on the code itself and holds under concurrent requests, so the fourth guess is refused even if it is the right one, and a new code has to be requested.
+
 **Sliding window per user AND per IP** --- limits how many times codes can be guessed.
 
 ```
@@ -124,6 +127,10 @@ Time    Event                      Counter  Status
 14:19   User T verify (wrong)      20       OK
 14:20   User U verify (wrong)      21       BLOCKED
 ```
+
+### MFA Attempt Limit
+
+An authenticator code is never sent, so there is no code to run out of attempts on, and each sign-in starts a new challenge. Failed MFA verifications are therefore counted per user across sign-ins: after `mfa.maxAttemptsPerUser` (default 10) within `mfa.attemptWindow` (default 3600 seconds) every verification is refused with `VERIFY_TOO_MANY_ATTEMPTS`, a correct code included, until the window ends. An accepted code clears the count.
 
 ## Resend Delay vs Rate Limit Window
 
@@ -171,7 +178,7 @@ sequenceDiagram
 - **Lock release**: Automatic on TTL or manual after refresh completes
 
 :::warning[Token Reuse Attack]
-If a refresh token is used twice (detected as reuse attack), the entire session and its token family are invalidated immediately. This is security enforcement, not rate limiting.
+A refresh token presented again after its grace period (`jwt.refreshToken.rotationGracePeriod`, default 30 seconds) is refused, and with `reuseDetection` on the session is revoked. Inside the grace period it returns the same new tokens, so two tabs refreshing at once are not affected. This is security enforcement, not rate limiting. See [token rotation](/docs/concepts/token-management#token-rotation).
 :::
 
 ## Storage Backend Considerations

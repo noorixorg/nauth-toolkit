@@ -1,6 +1,7 @@
 import { CsrfHandler } from './csrf.handler';
 import { CsrfService } from '../services/csrf.service';
 import { NAuthConfig } from '../interfaces/config.interface';
+import { AuthErrorCode } from '../enums/error-codes.enum';
 import { NAuthRequest, NAuthResponse } from '../platform/interfaces';
 
 /**
@@ -124,5 +125,73 @@ describe('CsrfHandler', () => {
     await handler.handle(req, res, next);
 
     expect((res.setCookie as unknown as jest.Mock).mock.calls[0][2]).toMatchObject({ priority: 'low' });
+  });
+
+  describe('security.csrf.enabled = false', () => {
+    const disabledConfig = (): NAuthConfig => {
+      const config = createConfig();
+      config.security = { csrf: { enabled: false } };
+      return config;
+    };
+
+    it('lets a write through without a token', async () => {
+      const handler = new CsrfHandler(new CsrfService(disabledConfig()), disabledConfig());
+      const req = createReq('POST', {});
+      const res = { setCookie: jest.fn(), header: jest.fn() } as unknown as NAuthResponse;
+      const next = jest.fn(async () => undefined);
+
+      await handler.handle(req, res, next);
+
+      expect(next).toHaveBeenCalledTimes(1);
+      expect(req.attributes.nauthCsrfError).toBeUndefined();
+    });
+
+    it('does not hand out a CSRF cookie on a read', async () => {
+      const handler = new CsrfHandler(new CsrfService(disabledConfig()), disabledConfig());
+      const res = { setCookie: jest.fn(), header: jest.fn() } as unknown as NAuthResponse;
+
+      await handler.handle(
+        createReq('GET', {}),
+        res,
+        jest.fn(async () => undefined),
+      );
+
+      expect(res.setCookie).not.toHaveBeenCalled();
+    });
+  });
+
+  it('is enforced with the default names when the application has no security.csrf block', async () => {
+    const config = createConfig();
+    delete config.security;
+    const handler = new CsrfHandler(new CsrfService(config), config);
+    const req = createReq('POST', {});
+    const res = { setCookie: jest.fn(), header: jest.fn() } as unknown as NAuthResponse;
+
+    await handler.handle(
+      req,
+      res,
+      jest.fn(async () => undefined),
+    );
+
+    expect((req.attributes.nauthCsrfError as { code?: string } | undefined)?.code).toBe(
+      AuthErrorCode.CSRF_TOKEN_MISSING,
+    );
+  });
+
+  it('records a mismatch, rather than failing the request, when the two tokens differ in length', async () => {
+    const config = createConfig();
+    const handler = new CsrfHandler(new CsrfService(config), config);
+    const req = createReq('POST', { nauth_csrf_token: 'a'.repeat(64) });
+    (req as unknown as { getHeader: (name: string) => string | undefined }).getHeader = (name: string) =>
+      name.toLowerCase() === 'x-csrf-token' ? 'short' : undefined;
+    const res = { setCookie: jest.fn(), header: jest.fn() } as unknown as NAuthResponse;
+    const next = jest.fn(async () => undefined);
+
+    await handler.handle(req, res, next);
+
+    expect(next).toHaveBeenCalledTimes(1);
+    expect((req.attributes.nauthCsrfError as { code?: string } | undefined)?.code).toBe(
+      AuthErrorCode.CSRF_TOKEN_INVALID,
+    );
   });
 });

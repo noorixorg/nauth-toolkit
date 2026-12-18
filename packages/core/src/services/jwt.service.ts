@@ -45,6 +45,9 @@ export interface JwtPayload {
 
   /** Device ID */
   deviceId?: string;
+
+  /** Unique token id. Present on refresh tokens, so no two of them are ever the same string. */
+  jti?: string;
 }
 
 /**
@@ -436,6 +439,10 @@ export class JwtService {
       tokenFamily: data.tokenFamily,
     })
       .setProtectedHeader({ alg: algorithm })
+      // Every refresh token is unique. `iat` only has one-second resolution, so without this a
+      // token exchanged in the second it was issued came back as the very same string: the
+      // "new" token was one already marked as used, and the next refresh was refused.
+      .setJti(crypto.randomBytes(16).toString('base64url'))
       .setIssuedAt()
       .setExpirationTime(data.expiresIn ?? this.config.refreshToken.expiresIn);
 

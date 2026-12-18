@@ -1265,6 +1265,7 @@ export class AuthModule {
             clientInfoService?: ClientInfoService,
             hookRegistry?: HookRegistryService,
             authorizationService?: AuthorizationService,
+            storageAdapter?: StorageAdapter,
           ) => {
             return new MFAService(
               mfaDeviceRepository,
@@ -1276,6 +1277,7 @@ export class AuthModule {
               clientInfoService,
               hookRegistry,
               authorizationService,
+              storageAdapter,
             );
           },
           inject: [
@@ -1289,6 +1291,8 @@ export class AuthModule {
             { token: HookRegistryService, optional: true },
             // Non-optional: enforces the admin MFA operations (exemption, device removal).
             AuthorizationService,
+            // Holds the per-user count of failed MFA verifications.
+            'STORAGE_ADAPTER',
           ],
         },
         {

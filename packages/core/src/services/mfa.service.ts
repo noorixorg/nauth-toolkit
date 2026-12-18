@@ -9,6 +9,7 @@ import { MFAMethod, MFADeviceMethod } from '../enums/mfa-method.enum';
 import { ChallengeService } from './challenge.service';
 import { AuthChallenge } from '../dto/auth-challenge.dto';
 import { NAuthConfig } from '../interfaces/config.interface';
+import { StorageAdapter } from '../interfaces/storage-adapter.interface';
 import { NAuthLogger } from '../utils/nauth-logger';
 import { InternalAuthAuditService as AuthAuditService } from './auth-audit.service';
 import { AuthAuditEventType } from '../enums/auth-audit-event-type.enum';
@@ -461,7 +462,70 @@ export class MFAService {
     private readonly clientInfoService?: ClientInfoService,
     private readonly hookRegistry?: HookRegistryService,
     private readonly authorizationService?: AuthorizationService,
+    private readonly storageAdapter?: StorageAdapter,
   ) {}
+
+  /**
+   * Count one MFA verification against the user, before the code is looked at.
+   *
+   * A sign-in challenge allows only a few guesses, but each sign-in starts a fresh challenge, so
+   * someone who knows the password could keep signing in and guess a six-digit code. This count
+   * spans every sign-in. The attempt is reserved first, so requests sent in parallel cannot all
+   * be checked against the same remaining budget, and a code that is accepted clears the count.
+   *
+   * @param user - The user whose code is about to be verified
+   * @throws {NAuthException} VERIFICATION_TOO_MANY_ATTEMPTS once the window's attempts are used up
+   */
+  private async reserveVerificationAttempt(user: IUser): Promise<void> {
+    const maxAttempts = this.config?.mfa?.maxAttemptsPerUser ?? 10;
+    if (!this.storageAdapter || maxAttempts <= 0) {
+      return;
+    }
+
+    const windowSeconds = this.config?.mfa?.attemptWindow ?? 3600;
+    const key = this.verificationAttemptsKey(user);
+    const attempts = await this.storageAdapter.incr(key, windowSeconds);
+    if (attempts <= maxAttempts) {
+      return;
+    }
+
+    let retryAfter = await this.storageAdapter.ttl(key);
+    if (retryAfter < 0) {
+      // A counter left without an expiry would block the user for good
+      await this.storageAdapter.expire(key, windowSeconds);
+      retryAfter = windowSeconds;
+    }
+    retryAfter = Math.max(1, retryAfter);
+
+    this.logger?.warn?.(`MFA verification refused for user ${user.sub}: too many failed attempts`);
+    throw new NAuthException(
+      AuthErrorCode.VERIFICATION_TOO_MANY_ATTEMPTS,
+      'Too many incorrect codes. Please try again later.',
+      { retryAfter },
+    );
+  }
+
+  /**
+   * Forget the user's failed MFA verifications once a code has been accepted.
+   *
+   * @param user - The user who just verified
+   */
+  private async clearVerificationAttempts(user: IUser): Promise<void> {
+    if (!this.storageAdapter) {
+      return;
+    }
+    await this.storageAdapter.del(this.verificationAttemptsKey(user));
+  }
+
+  /**
+   * Storage key holding the user's count of MFA verifications in the current window.
+   *
+   * @param user - The user being verified
+   * @returns The storage key
+   */
+  private verificationAttemptsKey(user: IUser): string {
+    return `nauth:mfa-attempts:user:${user.id}`;
+  }
 
   /**
    * Get current user from authenticated context
@@ -671,9 +735,14 @@ export class MFAService {
    *
    * Routes the verification request to the correct provider based on method name.
    *
+   * Each call counts against the user's `mfa.maxAttemptsPerUser` budget for the current
+   * `mfa.attemptWindow`, and an accepted code clears it. Once the budget is used up the call is
+   * refused, with a correct code too, until the window ends.
+   *
    * @param dto - Request DTO with user sub, method name, code, and optional device ID
    * @returns Response DTO with verification result
    * @throws {NAuthException} If method is not available or verification fails
+   * @throws {NAuthException} VERIFICATION_TOO_MANY_ATTEMPTS when the user has failed too many verifications
    *
    * @example
    * ```typescript
@@ -710,7 +779,11 @@ export class MFAService {
         const providerWithBackup = firstProvider as IMFAProviderService & {
           verifyBackupCode: (user: IUser, code: string) => Promise<boolean>;
         };
+        await this.reserveVerificationAttempt(user);
         const isValid = await providerWithBackup.verifyBackupCode(user, dto.code as string);
+        if (isValid) {
+          await this.clearVerificationAttempts(user);
+        }
         return { valid: isValid };
       }
       throw new NAuthException(AuthErrorCode.VALIDATION_FAILED, 'Backup code verification not available');
@@ -718,9 +791,13 @@ export class MFAService {
 
     // Get provider and verify (provider derives user from context)
     const provider = this.getProvider(dto.methodName);
+    await this.reserveVerificationAttempt(user);
     const isValid = await this.withUserContext(user, async () => {
       return await provider.verify(dto.code, dto.deviceId);
     });
+    if (isValid) {
+      await this.clearVerificationAttempts(user);
+    }
     return { valid: isValid };
   }
 

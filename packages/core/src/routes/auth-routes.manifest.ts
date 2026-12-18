@@ -114,11 +114,22 @@ export const AUTH_ROUTES_MANIFEST: readonly AnyNAuthRouteDefinition[] = [
     status: 200,
     source: 'body',
     dto: RefreshTokenDTO,
-    handler: ({ dto, cookies, services, config }) => {
+    handler: ({ dto, cookies, services, config, delivery }) => {
       // In cookie delivery the token never reaches the body, so fall back to the
       // configured cookie. Consumers hand-rolling this have historically hardcoded
       // 'nauth_refresh_token', which breaks under a custom cookieNamePrefix.
+      //
+      // SECURITY: only in cookie delivery. The refresh cookie is httpOnly so that page
+      // script can never read the token. On a JSON-delivery route the new tokens are
+      // returned in the body, so reading the cookie there would let any script on the
+      // page trade the cookie for tokens it can keep.
       if (!dto.refreshToken?.trim()) {
+        if (delivery !== 'cookies') {
+          // Refused here rather than in the service: the service's failure path clears the
+          // browser's auth cookies, and this route never read them. Clearing them would let
+          // any page that can make the browser post here sign the user out.
+          throw new NAuthException(AuthErrorCode.TOKEN_INVALID, 'Refresh token is required');
+        }
         dto.refreshToken = cookies[getRefreshTokenCookieName(config)] ?? '';
       }
       return services.authService.refreshToken(dto);

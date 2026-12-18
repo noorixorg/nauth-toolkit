@@ -55,10 +55,13 @@ describe('BaseMFAProviderService', () => {
       save: jest.fn(),
       find: jest.fn(),
       findOne: jest.fn(),
+      update: jest.fn().mockResolvedValue({ affected: 1 }),
+      increment: jest.fn().mockResolvedValue({ affected: 1 }),
     } as any;
 
     mockUserRepository = {
       save: jest.fn(),
+      update: jest.fn().mockResolvedValue({ affected: 1 }),
       findOne: jest.fn(),
     } as any;
 
@@ -145,7 +148,14 @@ describe('BaseMFAProviderService', () => {
 
       expect(codes.length).toBe(10);
       expect(codes[0]).toMatch(/^[A-Z0-9]+$/);
-      expect(mockUserRepository.save).toHaveBeenCalled();
+      // Only the backup-code column is written. Saving the request's whole copy of the user,
+      // read before the codes were hashed, would overwrite anything changed in the meantime.
+      expect(mockUserRepository.save).not.toHaveBeenCalled();
+      expect(mockUserRepository.update).toHaveBeenCalledTimes(1);
+      const [criteria, changes] = (mockUserRepository.update as jest.Mock).mock.calls[0];
+      expect(criteria).toEqual({ id: (mockUser as any).id });
+      expect(Object.keys(changes)).toEqual(['backupCodes']);
+      expect(changes.backupCodes).toHaveLength(10);
     });
 
     it('should use custom code count from config', async () => {
@@ -195,7 +205,29 @@ describe('BaseMFAProviderService', () => {
       const result = await (service as any).verifyBackupCode(userWithCodes, 'code-1');
 
       expect(result).toBe(true);
-      expect(mockUserRepository.save).toHaveBeenCalled();
+      expect(mockUserRepository.save).not.toHaveBeenCalled();
+      expect(mockUserRepository.update).toHaveBeenCalledWith(
+        { id: (mockUser as any).id },
+        { backupCodes: ['hashed-code-2'] },
+      );
+    });
+
+    it('should verify against whole hashes when the stored list comes back in pieces', async () => {
+      // What a comma-joined column returns for two argon2 hashes
+      const first = '$argon2id$v=19$m=65536,t=3,p=4$c2FsdEE$aGFzaEE';
+      const second = '$argon2id$v=19$m=65536,t=3,p=4$c2FsdEI$aGFzaEI';
+      const userWithCodes = { ...mockUser, backupCodes: [...first.split(','), ...second.split(',')] };
+      (mockPasswordService as any).verifyPassword.mockImplementation(
+        async (_code: string, hash: string) => hash === second,
+      );
+
+      const result = await (service as any).verifyBackupCode(userWithCodes, 'code-2');
+
+      expect(result).toBe(true);
+      expect((mockPasswordService as any).verifyPassword).toHaveBeenCalledWith('code-2', first);
+      expect((mockPasswordService as any).verifyPassword).toHaveBeenCalledWith('code-2', second);
+      // The used code is removed; the other stays whole
+      expect(mockUserRepository.update).toHaveBeenCalledWith({ id: (mockUser as any).id }, { backupCodes: [first] });
     });
 
     it('should return false when no backup codes available', async () => {
@@ -256,6 +288,18 @@ describe('BaseMFAProviderService', () => {
       mockConfig.mfa!.enforcement = 'OPTIONAL';
       const result = await (service as any).isMFARequired(mockUser);
       expect(result).toBe(false);
+    });
+  });
+
+  describe('updateDeviceUsage', () => {
+    it('writes the usage columns by id and never saves a device it read earlier', async () => {
+      // A saved copy would re-create a device removed in between, and lose concurrent counts
+      await (service as unknown as { updateDeviceUsage(id: number): Promise<void> }).updateDeviceUsage(4);
+
+      expect(mockMfaDeviceRepository.update).toHaveBeenCalledWith({ id: 4 }, { lastUsedAt: expect.any(Date) });
+      expect(mockMfaDeviceRepository.increment).toHaveBeenCalledWith({ id: 4 }, 'usageCount', 1);
+      expect(mockMfaDeviceRepository.save).not.toHaveBeenCalled();
+      expect(mockMfaDeviceRepository.findOne).not.toHaveBeenCalled();
     });
   });
 });

@@ -84,6 +84,14 @@ mfa: {
 
 See [Configuration > MFA](/docs/concepts/configuration#multi-factor-authentication) for the full reference.
 
+:::note[When a remembered device stops skipping MFA]
+A trusted device skips MFA only if it was trusted after the account's current password was set and after MFA was enrolled. Changing or resetting the password, or enrolling MFA for the first time, means every device has to pass MFA once more. A wrong email, SMS or authenticator code counts against the challenge; after `challenge.maxAttempts` (default 3) the challenge ends with `CHALLENGE_MAX_ATTEMPTS` and the user signs in again.
+:::
+
+:::note[Wrong codes are also counted per user]
+Signing in again starts a new challenge, so wrong codes are counted per user as well: after `mfa.maxAttemptsPerUser` failures (default 10) within `mfa.attemptWindow` (default one hour) every verification is refused with `VERIFY_TOO_MANY_ATTEMPTS`, a correct code included, until the window ends. The error's `retryAfter` says how long that is. An accepted code clears the count.
+:::
+
 ## Enforcement Modes
 
 | Mode | Behavior | Best For |

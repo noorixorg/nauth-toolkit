@@ -137,6 +137,12 @@ export { GeoLocationService } from './services/geo-location.service';
  */
 export { runNAuthMigrationsOnStartup } from './utils/setup/run-nauth-migrations';
 
+/**
+ * Rebuilds a list of password hashes that a comma-joined array column split apart.
+ * For database adapter packages, which apply it when reading such a column.
+ */
+export { rejoinHashList } from './utils/hash-list';
+
 // ============================================================================
 // Lifecycle Hooks (Internal)
 // ============================================================================
