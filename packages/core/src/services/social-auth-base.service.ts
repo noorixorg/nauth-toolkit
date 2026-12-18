@@ -34,6 +34,16 @@ import { ensureValidatedDto } from '../utils/dto-validator';
 const SOCIAL_SIGNUP_USER_ID = 'SOCIAL_SIGNUP_USER_ID';
 
 /**
+ * Normalize an email the way the request DTOs do (trimmed, lowercased).
+ *
+ * @param email - Email to normalize
+ * @returns Normalized email
+ */
+function normalizeEmail(email: string): string {
+  return email.trim().toLowerCase();
+}
+
+/**
  * Base Social Auth Provider Service
  *
  * Abstract base class that provides common functionality for all social auth providers.
@@ -295,8 +305,12 @@ export abstract class BaseSocialAuthProviderService implements ISocialAuthProvid
       // Generate JWT tokens and session
       return await this.createAuthResponse(user, 'mobile');
     } catch (error) {
-      // Re-throw PRESIGNUP_FAILED errors as-is (from preSignup hook)
-      if (error instanceof NAuthException && error.code === AuthErrorCode.PRESIGNUP_FAILED) {
+      // Re-throw errors the caller can act on as-is: PRESIGNUP_FAILED (from preSignup hook) and
+      // EMAIL_EXISTS (the user should sign in and link the provider instead).
+      if (
+        error instanceof NAuthException &&
+        (error.code === AuthErrorCode.PRESIGNUP_FAILED || error.code === AuthErrorCode.EMAIL_EXISTS)
+      ) {
         throw error;
       }
       const errorMessage = error instanceof Error ? error.message : 'Unknown error';
@@ -448,7 +462,35 @@ export abstract class BaseSocialAuthProviderService implements ISocialAuthProvid
   }
 
   /**
+   * Find a user by the email a provider returned, ignoring case.
+   *
+   * Every other write path stores emails trimmed and lowercased, but providers return them as
+   * typed (Entra commonly sends `John.Smith@Contoso.com`), and Postgres compares them
+   * case-sensitively. The fallback to the provider's exact spelling finds users that releases
+   * before 0.8.6 stored unnormalized, so they are matched rather than duplicated.
+   *
+   * @param providerEmail - Email exactly as returned by the provider
+   * @returns The matching user, or null
+   */
+  private async findUserByProviderEmail(providerEmail: string): Promise<IUser | null> {
+    const normalizedEmail = normalizeEmail(providerEmail);
+    const user = (await this.userRepository.findOne({ where: { email: normalizedEmail } })) as IUser | null;
+    if (user || normalizedEmail === providerEmail) {
+      return user;
+    }
+    return (await this.userRepository.findOne({ where: { email: providerEmail } })) as IUser | null;
+  }
+
+  /**
    * Find existing user or create new one
+   *
+   * Emails are matched case-insensitively and stored lowercased.
+   *
+   * @param profile - Profile returned by the provider
+   * @param providerConfig - Provider configuration
+   * @returns The linked or newly created user
+   * @throws {NAuthException} EMAIL_EXISTS when the email belongs to an account that may not be auto-linked
+   * @throws {NAuthException} SIGNUP_DISABLED when no user matches and signup is disabled
    */
   protected async findOrCreateUser(profile: OAuthUserProfile, providerConfig: SocialProviderConfig): Promise<IUser> {
     // First, try to find user by social account
@@ -458,9 +500,10 @@ export abstract class BaseSocialAuthProviderService implements ISocialAuthProvid
       return (socialAccount as unknown as { user?: IUser }).user as IUser;
     }
 
-    // If auto-link is enabled, try to find by email
-    if (providerConfig.autoLink === true && profile.email) {
-      // Get full user entity (need internal id for foreign keys)
+    const existingUser = profile.email ? await this.findUserByProviderEmail(profile.email) : null;
+
+    // If auto-link is enabled, link to the account with this email
+    if (providerConfig.autoLink === true && existingUser) {
       // ============================================================================
       // SECURITY: Safe auto-linking rules
       // ============================================================================
@@ -470,45 +513,53 @@ export abstract class BaseSocialAuthProviderService implements ISocialAuthProvid
       //
       // WHY: This enables "password-first account -> later social login (same email)" without requiring
       // the local account to be verified first, while still requiring proof of email ownership.
-      const existingUser = (await this.userRepository.findOne({
-        where: { email: profile.email },
-      })) as IUser | null;
+      const providerVerified = profile.verified === true;
 
-      if (existingUser) {
-        const providerVerified = profile.verified === true;
+      if (!existingUser.isEmailVerified && providerVerified) {
+        // Provider verified the email; promote local email verification.
+        await this.userRepository.update({ id: existingUser.id }, { isEmailVerified: true });
+        existingUser.isEmailVerified = true;
+      }
 
-        if (!existingUser.isEmailVerified && providerVerified) {
-          // Provider verified the email; promote local email verification.
-          await this.userRepository.update({ id: existingUser.id }, { isEmailVerified: true });
-          existingUser.isEmailVerified = true;
-        }
-
-        if (existingUser.isEmailVerified || providerVerified) {
-          return existingUser;
-        }
+      if (existingUser.isEmailVerified || providerVerified) {
+        return existingUser;
       }
     }
 
     // Create new user if allowSignup is enabled
     if (providerConfig.allowSignup !== false) {
+      // Reaching here with a taken email means auto-linking is off or the email is unproven.
+      // Email is unique, so say so instead of failing on the database constraint.
+      if (existingUser) {
+        throw new NAuthException(
+          AuthErrorCode.EMAIL_EXISTS,
+          'An account with this email already exists. Sign in to it and link this provider from your account settings.',
+        );
+      }
+
+      const newProfile: OAuthUserProfile = {
+        ...profile,
+        email: profile.email ? normalizeEmail(profile.email) : profile.email,
+      };
+
       this.logger?.log?.(
-        `[SocialAuth] Creating user: email=${profile.email}, isEmailVerified=${profile.verified || false}`,
+        `[SocialAuth] Creating user: email=${newProfile.email}, isEmailVerified=${newProfile.verified || false}`,
       );
 
       // ============================================================================
       // Pre-Signup Hook: Execute validation hooks before user creation
       // ============================================================================
       if (this.hookRegistry) {
-        await this.hookRegistry.executePreSignup(profile, 'social', this.providerName, false);
+        await this.hookRegistry.executePreSignup(newProfile, 'social', this.providerName, false);
       }
 
       const savedUser = await this.createSocialUser(
-        profile.email || '',
-        profile.firstName,
-        profile.lastName,
-        profile.verified || false,
+        newProfile.email || '',
+        newProfile.firstName,
+        newProfile.lastName,
+        newProfile.verified || false,
         this.providerName,
-        profile, // Pass profile for post-signup hook metadata
+        newProfile, // Pass profile for post-signup hook metadata
       );
 
       this.logger?.log?.(

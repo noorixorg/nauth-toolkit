@@ -541,6 +541,150 @@ describe('BaseSocialAuthProviderService', () => {
   });
 
   // ============================================================================
+  // Email matching: providers return emails as typed, the toolkit stores them lowercased
+  // ============================================================================
+  describe('provider email casing', () => {
+    const MIXED = 'John.Smith@Contoso.com';
+    const LOWER = 'john.smith@contoso.com';
+    let rows: Array<{ id: number; sub: string; email: string; isEmailVerified: boolean }>;
+
+    const profileWith = (overrides: Partial<OAuthUserProfile> = {}): OAuthUserProfile => ({
+      id: 'provider-id',
+      email: MIXED,
+      firstName: 'John',
+      lastName: 'Smith',
+      picture: null,
+      verified: true,
+      raw: { email: MIXED },
+      ...overrides,
+    });
+
+    const useProfile = (profile: OAuthUserProfile): void => {
+      const target = service as unknown as {
+        getOAuthProfile: () => Promise<OAuthUserProfile>;
+        verifyNativeToken: () => Promise<OAuthUserProfile>;
+      };
+      jest.spyOn(target, 'getOAuthProfile').mockResolvedValue(profile);
+      jest.spyOn(target, 'verifyNativeToken').mockResolvedValue(profile);
+    };
+
+    const linkedUserId = (): unknown => mockSocialAuthService.createOrUpdateSocialAccount.mock.calls[0]?.[0];
+
+    beforeEach(() => {
+      rows = [];
+      (mockConfig.social as { google: { autoLink: boolean } }).google.autoLink = true;
+      mockSocialAuthService.findSocialAccountByProvider.mockResolvedValue(null);
+      // Compares case-sensitively, as a Postgres varchar does.
+      mockUserRepository.findOne.mockImplementation((async (options: { where: { email: string } }) =>
+        rows.find((row) => row.email === options.where.email) ?? null) as never);
+      mockUserRepository.create.mockImplementation(((data: object) => data) as never);
+      mockUserRepository.save.mockImplementation((async (data: { email: string; isEmailVerified: boolean }) => {
+        const saved = { ...data, id: rows.length + 1, sub: `sub-${rows.length + 1}` };
+        rows.push(saved);
+        return saved;
+      }) as never);
+    });
+
+    it('links to the existing account when only the case differs', async () => {
+      rows.push({ id: 1, sub: 'sub-1', email: LOWER, isEmailVerified: true });
+      useProfile(profileWith());
+
+      await service.handleCallback({ code: 'code', state: 'valid-state' });
+
+      expect(rows).toHaveLength(1);
+      expect(linkedUserId()).toBe(1);
+    });
+
+    it('links on the native token path too', async () => {
+      rows.push({ id: 1, sub: 'sub-1', email: LOWER, isEmailVerified: true });
+      useProfile(profileWith());
+
+      await service.verifyToken({ idToken: 'id-token', provider: 'google' });
+
+      expect(rows).toHaveLength(1);
+      expect(linkedUserId()).toBe(1);
+    });
+
+    it('stores a new user with a trimmed, lowercased email and gives hooks the same value', async () => {
+      useProfile(profileWith({ email: ` ${MIXED} ` }));
+
+      await service.handleCallback({ code: 'code', state: 'valid-state' });
+
+      expect(rows.map((row) => row.email)).toEqual([LOWER]);
+      expect(mockHookRegistry.executePreSignup).toHaveBeenCalledWith(
+        expect.objectContaining({ email: LOWER, raw: { email: MIXED } }),
+        'social',
+        'google',
+        false,
+      );
+    });
+
+    it('still matches a user stored unnormalized by an earlier release', async () => {
+      rows.push({ id: 1, sub: 'sub-1', email: MIXED, isEmailVerified: true });
+      useProfile(profileWith());
+
+      await service.handleCallback({ code: 'code', state: 'valid-state' });
+
+      expect(rows).toHaveLength(1);
+      expect(linkedUserId()).toBe(1);
+    });
+
+    it('prefers the normalized account when an earlier release created a duplicate', async () => {
+      rows.push({ id: 1, sub: 'sub-1', email: MIXED, isEmailVerified: true });
+      rows.push({ id: 2, sub: 'sub-2', email: LOWER, isEmailVerified: true });
+      useProfile(profileWith());
+
+      await service.handleCallback({ code: 'code', state: 'valid-state' });
+
+      expect(linkedUserId()).toBe(2);
+    });
+
+    it('does not link an unverified account to an unproven email that differs only in case', async () => {
+      rows.push({ id: 1, sub: 'sub-1', email: LOWER, isEmailVerified: false });
+      useProfile(profileWith({ verified: false }));
+
+      await expect(service.handleCallback({ code: 'code', state: 'valid-state' })).rejects.toMatchObject({
+        code: AuthErrorCode.EMAIL_EXISTS,
+      });
+
+      expect(rows).toEqual([{ id: 1, sub: 'sub-1', email: LOWER, isEmailVerified: false }]);
+      expect(mockSocialAuthService.createOrUpdateSocialAccount).not.toHaveBeenCalled();
+    });
+
+    describe('when auto-link is off and the email is taken', () => {
+      beforeEach(() => {
+        (mockConfig.social as { google: { autoLink: boolean } }).google.autoLink = false;
+        rows.push({ id: 1, sub: 'sub-1', email: LOWER, isEmailVerified: true });
+        useProfile(profileWith());
+      });
+
+      it('reports EMAIL_EXISTS from the callback without creating a user or running preSignup', async () => {
+        await expect(service.handleCallback({ code: 'code', state: 'valid-state' })).rejects.toMatchObject({
+          code: AuthErrorCode.EMAIL_EXISTS,
+        });
+
+        expect(rows).toHaveLength(1);
+        expect(mockHookRegistry.executePreSignup).not.toHaveBeenCalled();
+        expect(mockSocialAuthService.createOrUpdateSocialAccount).not.toHaveBeenCalled();
+      });
+
+      it('reports EMAIL_EXISTS from the native path instead of SOCIAL_TOKEN_INVALID', async () => {
+        await expect(service.verifyToken({ idToken: 'id-token', provider: 'google' })).rejects.toMatchObject({
+          code: AuthErrorCode.EMAIL_EXISTS,
+        });
+      });
+
+      it('still reports SIGNUP_DISABLED when signup is off', async () => {
+        (mockConfig.social as { google: { allowSignup: boolean } }).google.allowSignup = false;
+
+        await expect(service.handleCallback({ code: 'code', state: 'valid-state' })).rejects.toMatchObject({
+          code: AuthErrorCode.SIGNUP_DISABLED,
+        });
+      });
+    });
+  });
+
+  // ============================================================================
   // MFA grace period: signup vs returning login
   // ============================================================================
 

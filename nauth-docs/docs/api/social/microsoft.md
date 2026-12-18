@@ -98,6 +98,7 @@ Prefer `requiredRoles` over `requiredGroups`. The `groups` claim carries object 
 | `SOCIAL_CONFIG_MISSING` | Provider disabled, or clientId/clientSecret/callbackUrl absent | `undefined` |
 | `SOCIAL_EMAIL_REQUIRED` | Token carries no email and no email-shaped `preferred_username` | `undefined` |
 | `SOCIAL_TOKEN_INVALID` | Signature, audience or issuer check failed, or no ID token returned | `undefined` |
+| `SIGNUP_EMAIL_EXISTS` | Email belongs to an existing account that could not be auto-linked | `undefined` |
 
 Throws [`NAuthException`](/docs/api/core/exceptions/nauth-exception) with the codes listed above.
 

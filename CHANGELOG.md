@@ -5,6 +5,15 @@ All notable changes to nauth-toolkit will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.8.6] - 2026-12-18
+
+### Fixed
+
+- **Social login now matches emails case-insensitively.** Providers return emails as typed (Microsoft often sends `John.Smith@Contoso.com`), and on Postgres that missed the existing `john.smith@contoso.com` account and created a duplicate that password login, password reset and email codes could not find. Applies to Microsoft, Google, Apple and Facebook; new social users are stored with a lowercased email. See [account linking](https://nauth.dev/docs/guides/social/how-social-login-works#account-linking).
+- **Social login with a taken email that cannot be auto-linked returns `SIGNUP_EMAIL_EXISTS`** instead of a misleading `SOCIAL_TOKEN_INVALID`.
+
+**Postgres users:** check for mixed-case emails stored by earlier releases. The [v0.8.6 changelog](https://nauth.dev/changelog/v0.8.6) has the queries.
+
 ## [0.8.5] - 2026-11-30
 
 ### Fixed

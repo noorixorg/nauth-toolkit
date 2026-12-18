@@ -307,7 +307,7 @@ Microsoft emits no `email_verified` claim, so nauth-toolkit derives the equivale
 | Work/school without `xms_edov` | No |
 
 :::warning
-This is why the `xms_edov` optional claim matters. For work accounts, a tenant administrator controls the `email` and `upn` values of users in their own directory, including domains they do not own. Auto-linking on an unproven email would let someone create a directory, set a user's email to `ceo@yourcustomer.com`, and be merged into that account — the [nOAuth](https://www.descope.com/blog/post/noauth) pattern. Without `xms_edov`, a matching email produces a separate account rather than a merge.
+This is why the `xms_edov` optional claim matters. For work accounts, a tenant administrator controls the `email` and `upn` values of users in their own directory, including domains they do not own. Auto-linking on an unproven email would let someone create a directory, set a user's email to `ceo@yourcustomer.com`, and be merged into that account — the [nOAuth](https://www.descope.com/blog/post/noauth) pattern. Without `xms_edov`, a sign-in whose email matches an existing account is refused with `SIGNUP_EMAIL_EXISTS` rather than merged; the user can sign in to that account and link Microsoft from there.
 :::
 
 ## Limits

@@ -386,9 +386,10 @@ export class MicrosoftSocialAuthService extends BaseSocialAuthProviderService im
    * controls the `email` claim for users in their own directory and can set it to a domain
    * they do not own.
    *
-   * So when the email is unproven, auto-linking is disabled outright for this attempt and a
-   * separate account is created instead. The user can still link deliberately from an
-   * authenticated session, which requires proving they hold the existing account.
+   * So when the email is unproven, auto-linking is disabled outright for this attempt: a new
+   * account is created, or EMAIL_EXISTS is thrown when the address is already taken. The user
+   * can still link deliberately from an authenticated session, which requires proving they
+   * hold the existing account.
    *
    * @param profile - Profile built from the verified ID token
    * @param providerConfig - Microsoft provider configuration
@@ -402,7 +403,7 @@ export class MicrosoftSocialAuthService extends BaseSocialAuthProviderService im
     if (profile.verified !== true && providerConfig.autoLink !== false) {
       this.logger?.warn?.(
         `[MicrosoftAuth] Auto-link suppressed for ${profile.id}: email is not proven (no xms_edov). ` +
-          'A separate account will be created; the user can link deliberately once signed in.',
+          'If the address is already taken this sign-in is refused; the user can link deliberately once signed in.',
       );
       return await super.findOrCreateUser(profile, { ...providerConfig, autoLink: false });
     }

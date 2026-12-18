@@ -401,9 +401,11 @@ When a user signs in with a social provider and their email matches an existing 
 | Setting | Behavior |
 | --- | --- |
 | `autoLink: true` | Social account is automatically linked to the existing account |
-| `autoLink: false` | Returns an error — user must explicitly link via security settings |
+| `autoLink: false` | Returns `SIGNUP_EMAIL_EXISTS` — user must sign in and link via security settings |
 | `allowSignup: true` | New users can create accounts via social login |
 | `allowSignup: false` | Only existing users can use social login |
+
+Emails are matched case-insensitively: a provider returning `John.Smith@Contoso.com` matches an account stored as `john.smith@contoso.com`. New accounts are stored with a lowercased email.
 
 Users can manage linked accounts from their security settings:
 
@@ -484,6 +486,7 @@ Apple uses POST with `form_post` response mode for callbacks. Ensure your backen
 | `SOCIAL_ACCOUNT_NOT_FOUND` | Social account not linked to any user | Link the account or sign in differently |
 | `SOCIAL_ACCOUNT_EXISTS` | Provider and provider ID already registered | Use existing account or sign in with that account |
 | `SOCIAL_ACCESS_DENIED` | Authenticated, but a provider access policy refused the account | Ask an administrator for access — retrying will not help |
+| `SIGNUP_EMAIL_EXISTS` | Email belongs to an existing account that could not be auto-linked | Sign in to that account, then link the provider |
 | `SIGNUP_DISABLED` | `allowSignup: false` and no matching account | Contact admin or sign up with email |
 | `VALIDATION_FAILED` | Request payload failed validation | Check request parameters |
 

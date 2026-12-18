@@ -1562,6 +1562,7 @@ if (result.challengeName) {
 | Code | When |
 |------|------|
 | `SOCIAL_TOKEN_INVALID` | Native token verification failed |
+| `SIGNUP_EMAIL_EXISTS` | Email belongs to an existing account that could not be auto-linked |
 
 See [Social Authentication Guide](../guides/social-auth) for native flow details.
 
